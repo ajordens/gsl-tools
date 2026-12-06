@@ -17,4 +17,6 @@ Use the commit body to explain why the change was made when the subject is not e
 
 Use GitHub's **Squash and merge** so each PR adds exactly one commit to `main`. Do not use **Create a merge commit** or **Rebase and merge**. Contributors can keep multiple commits on a PR branch during review.
 
-Use the PR title as the squash commit subject. Before merging, check that the final subject and body follow these guidelines, and remove any auto-generated list of intermediate commits.
+Use the PR title verbatim as the squash commit subject. If the title does not follow Conventional Commits, fix it before merging.
+
+When the subject alone is not enough, use the relevant details from the PR description to explain what changed and why. Keep any breaking-change notes. Leave verification details in the PR and remove the auto-generated list of intermediate commits.
