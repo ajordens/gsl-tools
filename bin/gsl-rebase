@@ -1,0 +1,239 @@
+#!/bin/bash
+
+set -o pipefail
+
+usage() {
+    printf '%s\n' \
+        'Usage: gsl-rebase [--cwd DIR] [--auto-cleanup] [--dry-run]' \
+        '' \
+        'Scan Git checkouts at and below the selected directory.' \
+        'Fetch and prune remote-tracking refs, then rebase each clean checkout onto its upstream.' \
+        'Check local and remote branches against the default branch on origin' \
+        '(or the sole remote if there is no origin). Skip checked-out branches.' \
+        'Recognize Git ancestry and, with authenticated gh, GitHub.com merged PRs.' \
+        '' \
+        '  --cwd DIR       Scan DIR instead of the current directory.' \
+        '  --auto-cleanup  Delete verified merged branches locally and remotely without prompting.' \
+        '  --dry-run       Fetch and report planned changes without rebasing or deleting branches.' \
+        '' \
+        'Without a terminal, report cleanup candidates but do not delete unless --auto-cleanup is set.'
+}
+
+scan_dir=.
+auto_cleanup=false
+dry_run=false
+while (( $# )); do
+    case "$1" in
+        --cwd)
+            if [[ -z "$2" || "$2" == -* ]]; then
+                printf '%s\n' '--cwd requires a directory. Prefix paths starting with - with ./.' >&2
+                exit 2
+            fi
+            scan_dir=$2
+            shift
+            ;;
+        --auto-cleanup) auto_cleanup=true ;;
+        --dry-run) dry_run=true ;;
+        -h|--help) usage; exit 0 ;;
+        *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+[[ "$scan_dir" == /* ]] || scan_dir=./$scan_dir
+cd -- "$scan_dir" || exit 2
+
+if ! command -v git >/dev/null 2>&1; then
+    printf 'Git is required.\n' >&2
+    exit 1
+fi
+
+# Git commands must use the discovered checkout, even when run from a Git hook.
+for var in $(git rev-parse --local-env-vars); do
+    unset "$var"
+done
+
+if ( : </dev/tty ) 2>/dev/null; then
+    exec 3</dev/tty
+    interactive=true
+else
+    interactive=false
+fi
+
+confirm_delete() {
+    local answer
+    if "$dry_run"; then
+        return 1
+    elif "$auto_cleanup"; then
+        return 0
+    elif ! "$interactive"; then
+        return 1
+    elif command -v gum >/dev/null 2>&1 && [[ -t 2 ]]; then
+        gum confirm --default=false "Delete $1?" <&3 >&2
+    else
+        printf 'Delete %s? [y/N] ' "$1" >&2
+        IFS= read -r answer <&3 && [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]]
+    fi
+}
+
+operation_in_progress() {
+    local marker path
+    for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer BISECT_START; do
+        path=$(git rev-parse --git-path "$marker") || return 0
+        [[ ! -e "$path" ]] || return 0
+    done
+    return 1
+}
+
+sync_current_branch() {
+    local branch upstream
+    if ! branch=$(git symbolic-ref --quiet --short HEAD); then
+        printf 'Skip rebase: detached HEAD.\n'
+    elif ! upstream=$(git rev-parse --verify '@{upstream}^{commit}' 2>/dev/null); then
+        printf 'Skip rebase: %s has no available upstream.\n' "$branch"
+    elif git merge-base --is-ancestor "$upstream" HEAD; then
+        printf '%s already contains its upstream.\n' "$branch"
+    elif "$dry_run"; then
+        printf 'Would rebase %s onto its upstream.\n' "$branch"
+    else
+        printf 'Rebasing %s onto its upstream.\n' "$branch"
+        if ! git rebase --no-autostash --no-update-refs --rebase-merges --fork-point '@{upstream}'; then
+            if operation_in_progress && git rebase --abort; then
+                printf 'Rebase failed and was aborted.\n' >&2
+            else
+                printf 'Rebase failed. Check git status before retrying.\n' >&2
+            fi
+            return 1
+        fi
+    fi
+}
+
+merge_evidence() {
+    local base=$1 default=$2 github_repo=$3 branch=$4 tip=$5 matches head merge
+    if git cat-file -e "$tip^{commit}" 2>/dev/null &&
+        git --no-replace-objects merge-base --is-ancestor "$tip" "$base"; then
+        printf 'Git ancestry\n'
+        return 0
+    fi
+    [[ -n "$github_repo" ]] || return 1
+
+    # Require both the exact PR head and a merge commit still on the default branch.
+    if ! matches=$(GH_PROMPT_DISABLED=1 gh api --hostname github.com --paginate --method GET \
+        "repos/$github_repo/pulls" -f state=closed -f base="$default" \
+        -f head="${github_repo%%/*}:$branch" -F per_page=100 \
+        --jq '.[] | select(.merged_at and .merge_commit_sha and .head.repo and
+            ((.head.repo.full_name | ascii_downcase) == (.base.repo.full_name | ascii_downcase))) |
+            [.head.sha, .merge_commit_sha] | @tsv'); then
+        printf 'Could not verify GitHub PRs for %s.\n' "$branch" >&2
+        return 1
+    fi
+
+    while IFS=$'\t' read -r head merge; do
+        if [[ "$head" == "$tip" && "$merge" =~ ^[0-9a-f]{40}$ ]] &&
+            git --no-replace-objects merge-base --is-ancestor "$merge" "$base" 2>/dev/null; then
+            printf 'GitHub merged PR\n'
+            return 0
+        fi
+    done <<< "$matches"
+    return 1
+}
+
+clean_branches() {
+    local remotes remote fetch_url push_url github_repo='' snapshot default='' base=''
+    local local_refs tip ref branch evidence current failed=0
+    remotes=$(git remote) || return 1
+    case $'\n'"$remotes"$'\n' in
+        *$'\norigin\n'*) remote=origin ;;
+        *) remote=$remotes ;;
+    esac
+    if [[ -z "$remote" || "$remote" == *$'\n'* ]]; then
+        printf 'Skip cleanup: no origin or sole remote.\n'
+        return 0
+    fi
+
+    snapshot=$(git ls-remote --symref -- "$remote" HEAD 'refs/heads/*') || return 1
+    while IFS=$'\t' read -r tip ref; do
+        [[ "$ref" == HEAD ]] || continue
+        case "$tip" in
+            'ref: refs/heads/'*) default=${tip#ref: refs/heads/} ;;
+            *) base=$tip ;;
+        esac
+    done <<< "$snapshot"
+    if [[ -z "$default" || -z "$base" ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+        printf 'Skip cleanup: no fetched default branch for %s.\n' "$remote"
+        return 0
+    fi
+
+    fetch_url=$(git remote get-url --all -- "$remote") || return 1
+    push_url=$(git remote get-url --push --all -- "$remote") || return 1
+    if command -v gh >/dev/null 2>&1 &&
+        [[ "$fetch_url" =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)$ ]]; then
+        github_repo=${BASH_REMATCH[2]%.git}
+    fi
+
+    local_refs=$(git for-each-ref --format='%(objectname)%09%(refname)' refs/heads/) || return 1
+    while IFS=$'\t' read -r tip ref; do
+        [[ "$ref" == refs/heads/* ]] || continue
+        branch=${ref#refs/heads/}
+        [[ "$branch" != "$default" ]] || continue
+        current=$(git for-each-ref --format='%(worktreepath)' "$ref") || return 1
+        [[ -z "$current" ]] || continue
+        evidence=$(merge_evidence "$base" "$default" "$github_repo" "$branch" "$tip") || continue
+        printf 'Merged local branch: %s (%s)\n' "$branch" "$evidence"
+        if confirm_delete "local branch $branch"; then
+            if [[ $(git rev-parse --verify "$ref" 2>/dev/null) != "$tip" ]]; then
+                printf 'Skip deletion: %s changed since inspection.\n' "$ref" >&2
+                failed=1
+            elif ! git branch -D -- "$branch"; then
+                failed=1
+            fi
+        fi
+    done <<< "$local_refs"
+
+    while IFS=$'\t' read -r tip ref; do
+        [[ "$ref" == refs/heads/* ]] || continue
+        branch=${ref#refs/heads/}
+        [[ "$branch" != "$default" ]] || continue
+        current=$(git for-each-ref --format='%(worktreepath)' "$ref") || return 1
+        [[ -z "$current" ]] || continue
+        evidence=$(merge_evidence "$base" "$default" "$github_repo" "$branch" "$tip") || continue
+        printf 'Merged remote branch: %s/%s (%s)\n' "$remote" "$branch" "$evidence"
+        if [[ "$fetch_url" != "$push_url" || "$push_url" == *$'\n'* ]]; then
+            printf 'Skip deletion: %s does not have one identical fetch and push URL.\n' "$remote" >&2
+        elif confirm_delete "remote branch $remote/$branch"; then
+            # The lease prevents deletion if someone moved the branch after inspection.
+            git push --no-follow-tags --recurse-submodules=no --force-with-lease="$ref:$tip" \
+                -- "$remote" ":$ref" || failed=1
+        fi
+    done <<< "$snapshot"
+    return "$failed"
+}
+
+sync_repo() (
+    local repo=$1 status
+    cd -- "$repo" || return 1
+    [[ $(git rev-parse --show-prefix 2>/dev/null) == '' &&
+       $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]] || return 0
+    printf '\n== %s ==\n' "$repo"
+
+    if operation_in_progress; then
+        printf 'Skip checkout: Git operation in progress.\n'
+        return 0
+    fi
+    status=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || return 1
+    if [[ -n "$status" ]]; then
+        printf 'Skip checkout: dirty worktree.\n'
+        return 0
+    fi
+    git fetch --all --prune --no-prune-tags --no-tags --no-recurse-submodules || return 1
+    sync_current_branch && clean_branches
+)
+
+find . -name .git -prune -print0 | (
+    failed=0
+    while IFS= read -r -d '' marker; do
+        [[ -d "$marker" || -f "$marker" ]] || continue
+        sync_repo "${marker%/.git}" </dev/null || failed=1
+    done
+    exit "$failed"
+)
