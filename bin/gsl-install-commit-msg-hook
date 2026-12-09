@@ -1,0 +1,131 @@
+#!/bin/bash
+
+set -euo pipefail
+
+usage() {
+    printf '%s\n' \
+        'Usage: gsl-install-commit-msg-hook [--cwd DIR] [--dry-run]' \
+        '' \
+        'Install a per-repository commit-msg hook after policy config and dependencies are ready in every linked worktree.' \
+        '' \
+        '  --cwd DIR  Install in DIR instead of the current repository.' \
+        '  --dry-run  Report the hook path without writing it.'
+}
+
+scan_dir=.
+dry_run=false
+while (( $# )); do
+    case "$1" in
+        --cwd)
+            if (( $# < 2 )) || [[ -z "$2" || "$2" == -* ]]; then
+                printf '%s\n' '--cwd requires a directory. Prefix paths starting with - with ./.' >&2
+                exit 2
+            fi
+            scan_dir=$2
+            shift 2
+            ;;
+        --dry-run)
+            dry_run=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+script=${BASH_SOURCE[0]}
+while [[ -L "$script" ]]; do
+    link_dir=$(cd -P -- "$(dirname -- "$script")" && pwd) || exit 1
+    script=$(readlink "$script")
+    [[ "$script" == /* ]] || script=$link_dir/$script
+done
+gsl_root=$(cd -P -- "$(dirname -- "$script")/.." && pwd) || exit 1
+hook_source=$gsl_root/bin/gsl-commit-msg-hook
+hook_marker='# Managed by gsl-tools: commit-msg Commitlint'
+legacy_hook_marker='# Managed by gsl-tools: commit-msg line limit'
+
+if ! command -v git >/dev/null 2>&1; then
+    printf 'Git is required.\n' >&2
+    exit 1
+fi
+if ! repo_root=$(git -C "$scan_dir" rev-parse --show-toplevel 2>/dev/null); then
+    printf 'Not inside a Git working tree: %s\n' "$scan_dir" >&2
+    exit 1
+fi
+if git -C "$repo_root" config --get core.hooksPath >/dev/null 2>&1; then
+    printf 'A custom core.hooksPath is configured; refusing to change hook configuration.\n' >&2
+    exit 1
+fi
+worktrees=$(git -C "$repo_root" worktree list --porcelain) || {
+    printf 'Could not list linked worktrees.\n' >&2
+    exit 1
+}
+ready=true
+while IFS= read -r line; do
+    case "$line" in
+        'worktree '*)
+            worktree=${line#worktree }
+            if [[ ! -d "$worktree" ]]; then
+                printf 'Linked worktree is unavailable: %s\n' "$worktree" >&2
+                ready=false
+                continue
+            fi
+            if git -C "$worktree" config --get core.hooksPath >/dev/null 2>&1; then
+                printf 'A custom core.hooksPath is configured in linked worktree: %s\n' "$worktree" >&2
+                ready=false
+            fi
+            if [[ ! -f "$worktree/commitlint.config.mjs" ]]; then
+                printf 'Commitlint config is missing in linked worktree: %s\n' "$worktree" >&2
+                ready=false
+            fi
+            if [[ ! -x "$worktree/node_modules/.bin/commitlint" ]]; then
+                printf 'Commitlint is not installed in linked worktree: %s\n' "$worktree" >&2
+                ready=false
+            fi
+            ;;
+    esac
+done <<< "$worktrees"
+if [[ "$ready" != true ]]; then
+    printf 'Install policy dependencies in every linked worktree, then retry.\n' >&2
+    exit 1
+fi
+if [[ ! -f "$hook_source" || ! -r "$hook_source" ]]; then
+    printf 'Commit-msg hook source is not readable: %s\n' "$hook_source" >&2
+    exit 1
+fi
+
+hook_path=$(git -C "$repo_root" rev-parse --git-path hooks/commit-msg) || exit 1
+[[ "$hook_path" == /* ]] || hook_path=$repo_root/$hook_path
+
+if [[ -e "$hook_path" || -L "$hook_path" ]]; then
+    if [[ -L "$hook_path" || ! -f "$hook_path" ]] || {
+        ! grep -Fqx "$hook_marker" "$hook_path" && ! grep -Fqx "$legacy_hook_marker" "$hook_path"
+    }; then
+        printf 'An unmanaged commit-msg hook already exists at %s; refusing to replace it.\n' "$hook_path" >&2
+        exit 1
+    fi
+    action=Refresh
+else
+    action=Install
+fi
+
+if [[ "$dry_run" == true ]]; then
+    printf 'Would %s commit-msg hook at %s\n' "$action" "$hook_path"
+    exit 0
+fi
+
+mkdir -p "$(dirname -- "$hook_path")"
+tmp=$(mktemp "$hook_path.tmp.XXXXXX")
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+cp "$hook_source" "$tmp"
+chmod 755 "$tmp"
+mv -f "$tmp" "$hook_path"
+trap - EXIT HUP INT TERM
+printf '%s commit-msg hook at %s\n' "$action" "$hook_path"

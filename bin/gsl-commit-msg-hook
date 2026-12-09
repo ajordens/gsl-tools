@@ -1,0 +1,39 @@
+#!/bin/bash
+# Managed by gsl-tools: commit-msg Commitlint
+
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+    printf 'Usage: gsl-commit-msg-hook MESSAGE_FILE\n' >&2
+    exit 2
+fi
+
+message_file=$1
+if [[ ! -f "$message_file" || ! -r "$message_file" ]]; then
+    printf 'Commit message file is not readable: %s\n' "$message_file" >&2
+    exit 2
+fi
+
+if ! repo_root=$(git rev-parse --show-toplevel 2>/dev/null); then
+    printf 'Not inside a Git working tree.\n' >&2
+    exit 2
+fi
+
+case "$message_file" in
+    /*) ;;
+    *) message_file=$repo_root/$message_file ;;
+esac
+
+if [[ ! -f "$repo_root/commitlint.config.mjs" ]]; then
+    printf 'Commitlint config is not present at %s.\n' "$repo_root" >&2
+    exit 2
+fi
+
+commitlint=$repo_root/node_modules/.bin/commitlint
+if [[ ! -x "$commitlint" ]]; then
+    printf 'Commitlint is not installed in %s; install the repository dependencies first.\n' "$repo_root" >&2
+    exit 2
+fi
+
+cd "$repo_root"
+exec "$commitlint" --edit "$message_file"
