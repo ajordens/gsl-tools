@@ -12,7 +12,8 @@ usage() {
         'remote), and prune registrations whose directory is gone. Finish by running gsl-rebase, which' \
         'rebases each clean checkout and deletes verified merged local and remote branches.' \
         'Merged means Git ancestry or, with authenticated gh, a merged GitHub.com PR for the exact tip.' \
-        'Worktrees that are dirty, locked, mid-operation, unmerged, or detached at unmerged commits stay.' \
+        'Worktrees that are dirty, locked, mid-operation, unmerged, or detached stay, and so do branches that' \
+        'are only an ancestor of the default branch (a fresh branch looks like a fast-forward merge).' \
         '' \
         '  --cwd DIR       Scan DIR instead of the current directory.' \
         '  --auto-cleanup  Remove verified merged worktrees and branches without prompting.' \
@@ -104,7 +105,7 @@ worktree_dirty() (
 
 tidy_worktrees() {
     local remote default base github_repo snapshot fetch_url push_url status
-    local path branch tip flags evidence failed=0 prunable=false
+    local path branch tip flags evidence failed=0 prunable=false first_parent
     remote_base
     status=$?
     if (( status == 2 )); then
@@ -112,6 +113,7 @@ tidy_worktrees() {
     elif (( status != 0 )); then
         return 1
     fi
+    first_parent=$'\n'$(git rev-list --first-parent "$base")$'\n'
 
     while IFS=$'\037' read -r path branch tip flags; do
         if [[ "$flags" == *prunable* ]]; then
@@ -131,11 +133,16 @@ tidy_worktrees() {
             printf 'Skip worktree %s: uncommitted changes or a Git operation in progress.\n' "$path"
             continue
         fi
-        if [[ -n "$branch" ]]; then
-            evidence=$(merge_evidence "$base" "$default" "$github_repo" "$branch" "$tip") || continue
-        elif git --no-replace-objects merge-base --is-ancestor "$tip" "$base" 2>/dev/null; then
-            evidence='Git ancestry (detached HEAD)'
-        else
+        if [[ -z "$branch" ]]; then
+            printf 'Skip worktree %s: detached HEAD (tools such as Factory park work there).\n' "$path"
+            continue
+        fi
+        evidence=$(merge_evidence "$base" "$default" "$github_repo" "$branch" "$tip") || continue
+        # A branch whose tip is on the default branch's first-parent history is either a fresh
+        # branch or a fast-forward merge, and Git cannot tell them apart. Only a real merge commit
+        # or a merged pull request proves the work was merged.
+        if [[ "$evidence" == 'Git ancestry' && "$first_parent" == *$'\n'"$tip"$'\n'* ]]; then
+            printf 'Skip worktree %s: %s has no commits of its own on the default branch.\n' "$path" "$branch"
             continue
         fi
         printf 'Merged worktree: %s (%s, %s)\n' "$path" "${branch:-detached}" "$evidence"

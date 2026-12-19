@@ -64,6 +64,11 @@ git -C "$app" worktree lock "$tmp/scan/wt-locked"
 git -C "$app" worktree add -q "$tmp/scan/wt-gone" feat/gone
 git -C "$app" worktree add -q "$tmp/scan/wt-open" feat/open
 git -C "$app" worktree add -q --detach "$tmp/scan/wt-detached" main
+git -C "$app" worktree add -q -b feat/fresh "$tmp/scan/wt-fresh" main
+topic feat/forwarded forwarded.txt
+git -C "$app" merge -q --ff-only feat/forwarded
+git -C "$app" push -q origin main
+git -C "$app" worktree add -q "$tmp/scan/wt-forwarded" feat/forwarded
 echo scratch > "$tmp/scan/wt-dirty/untracked.txt"
 rm -rf "$tmp/scan/wt-gone"
 
@@ -76,7 +81,9 @@ check 'dry run keeps branches' remote_branch feat/merged
 
 "$root/bin/gsl-tidy" --cwd "$tmp/scan" --auto-cleanup > "$tmp/run.out" 2>&1 </dev/null
 check 'removes the merged worktree' absent "$tmp/scan/wt-merged"
-check 'removes the detached worktree at a merged commit' absent "$tmp/scan/wt-detached"
+check 'keeps the detached worktree' present "$tmp/scan/wt-detached"
+check 'keeps a fresh branch that is an ancestor of main' present "$tmp/scan/wt-fresh"
+check 'keeps a fast-forwarded branch it cannot tell from a fresh one' present "$tmp/scan/wt-forwarded"
 check 'prunes the stale registration' unregistered "$tmp/scan/wt-gone"
 check 'keeps the dirty worktree' present "$tmp/scan/wt-dirty"
 check 'keeps the locked worktree' present "$tmp/scan/wt-locked"
