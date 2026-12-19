@@ -1,6 +1,6 @@
 # Contributing
 
-Open a focused pull request against `main`. Describe what changed, why it matters, and how you verified it. For Bash changes, run `bash -n` on the modified scripts. Use disposable repositories to test behavior that rebases or deletes branches.
+Open a focused pull request against `main`. Describe what changed, why it matters, and how you verified it. For Bash changes, run `bash -n` on the modified scripts and `tests/gsl-tidy.test.sh`. Use disposable repositories to test behavior that rebases or deletes branches.
 
 ## Commit messages
 
