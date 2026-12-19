@@ -1,0 +1,173 @@
+#!/bin/bash
+
+set -o pipefail
+
+usage() {
+    printf '%s\n' \
+        'Usage: gsl-tidy [--cwd DIR] [--auto-cleanup] [--dry-run]' \
+        '' \
+        'Housekeeping for Git checkouts at and below the selected directory.' \
+        'For each primary checkout, fetch and prune remote-tracking refs, then remove linked worktrees' \
+        'that are clean and whose branch is merged into the default branch on origin (or the sole' \
+        'remote), and prune registrations whose directory is gone. Finish by running gsl-rebase, which' \
+        'rebases each clean checkout and deletes verified merged local and remote branches.' \
+        'Merged means Git ancestry or, with authenticated gh, a merged GitHub.com PR for the exact tip.' \
+        'Worktrees that are dirty, locked, mid-operation, unmerged, or detached at unmerged commits stay.' \
+        '' \
+        '  --cwd DIR       Scan DIR instead of the current directory.' \
+        '  --auto-cleanup  Remove verified merged worktrees and branches without prompting.' \
+        '  --dry-run       Fetch and report planned changes without removing or rebasing anything.' \
+        '' \
+        'Without a terminal, report candidates but do not delete unless --auto-cleanup is set.'
+}
+
+scan_dir=.
+auto_cleanup=false
+dry_run=false
+while (( $# )); do
+    case "$1" in
+        --cwd)
+            if [[ -z "$2" || "$2" == -* ]]; then
+                printf '%s\n' '--cwd requires a directory. Prefix paths starting with - with ./.' >&2
+                exit 2
+            fi
+            scan_dir=$2
+            shift
+            ;;
+        --auto-cleanup) auto_cleanup=true ;;
+        --dry-run) dry_run=true ;;
+        -h|--help) usage; exit 0 ;;
+        *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+script=${BASH_SOURCE[0]}
+while [[ -L "$script" ]]; do
+    link_dir=$(cd -P -- "$(dirname -- "$script")" && pwd) || exit 1
+    script=$(readlink -- "$script")
+    [[ "$script" == /* ]] || script=$link_dir/$script
+done
+gsl_root=$(cd -P -- "$(dirname -- "$script")/.." && pwd) || exit 1
+# shellcheck source=../lib/gsl-git.sh
+source "$gsl_root/lib/gsl-git.sh"
+
+[[ "$scan_dir" == /* ]] || scan_dir=./$scan_dir
+cd -- "$scan_dir" || exit 2
+scan_dir=$(pwd -P)
+
+if ! command -v git >/dev/null 2>&1; then
+    printf 'Git is required.\n' >&2
+    exit 1
+fi
+
+for var in $(git rev-parse --local-env-vars); do
+    unset "$var"
+done
+
+if ( : </dev/tty ) 2>/dev/null; then
+    exec 3</dev/tty
+    interactive=true
+else
+    interactive=false
+fi
+
+# Print "path<US>branch<US>tip<US>flags" for each linked worktree, where <US> is the ASCII unit
+# separator (a non-whitespace delimiter, so an empty branch survives `read`). The branch is empty
+# when HEAD is detached. The flags are "locked" and "prunable" separated by commas.
+linked_worktrees() {
+    local line path='' branch='' tip='' flags='' first=true
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ -z "$line" ]]; then
+            if [[ -n "$path" ]]; then
+                "$first" || printf '%s\037%s\037%s\037%s\n' "$path" "$branch" "$tip" "$flags"
+                first=false
+            fi
+            path='' branch='' tip='' flags=''
+            continue
+        fi
+        case "$line" in
+            'worktree '*) path=${line#worktree } ;;
+            'HEAD '*) tip=${line#HEAD } ;;
+            'branch refs/heads/'*) branch=${line#branch refs/heads/} ;;
+            locked*) flags+=${flags:+,}locked ;;
+            prunable*) flags+=${flags:+,}prunable ;;
+        esac
+    done < <(git worktree list --porcelain; printf '\n')
+}
+
+worktree_dirty() (
+    cd -- "$1" || exit 0
+    operation_in_progress && exit 0
+    [[ -n $(git status --porcelain --untracked-files=normal --ignore-submodules=none) ]]
+)
+
+tidy_worktrees() {
+    local remote default base github_repo snapshot fetch_url push_url status
+    local path branch tip flags evidence failed=0 prunable=false
+    remote_base
+    status=$?
+    if (( status == 2 )); then
+        return 0
+    elif (( status != 0 )); then
+        return 1
+    fi
+
+    while IFS=$'\037' read -r path branch tip flags; do
+        if [[ "$flags" == *prunable* ]]; then
+            printf 'Stale worktree registration: %s\n' "$path"
+            prunable=true
+            continue
+        fi
+        if [[ "$flags" == *locked* ]]; then
+            printf 'Skip worktree %s: locked.\n' "$path"
+            continue
+        fi
+        if [[ ! -d "$path" ]]; then
+            printf 'Skip worktree %s: missing directory.\n' "$path"
+            continue
+        fi
+        if worktree_dirty "$path"; then
+            printf 'Skip worktree %s: uncommitted changes or a Git operation in progress.\n' "$path"
+            continue
+        fi
+        if [[ -n "$branch" ]]; then
+            evidence=$(merge_evidence "$base" "$default" "$github_repo" "$branch" "$tip") || continue
+        elif git --no-replace-objects merge-base --is-ancestor "$tip" "$base" 2>/dev/null; then
+            evidence='Git ancestry (detached HEAD)'
+        else
+            continue
+        fi
+        printf 'Merged worktree: %s (%s, %s)\n' "$path" "${branch:-detached}" "$evidence"
+        if confirm_delete "worktree $path"; then
+            git worktree remove -- "$path" || failed=1
+        fi
+    done < <(linked_worktrees)
+
+    if "$prunable"; then
+        if confirm_delete 'stale worktree registrations'; then
+            git worktree prune --verbose || failed=1
+        fi
+    fi
+    return "$failed"
+}
+
+tidy_repo() (
+    local repo=$1
+    cd -- "$repo" || return 1
+    printf '\n== %s ==\n' "$repo"
+    git fetch --all --prune --no-prune-tags --no-tags --no-recurse-submodules || return 1
+    tidy_worktrees
+)
+
+failed=0
+while IFS= read -r -d '' marker; do
+    [[ -d "$marker" ]] || continue
+    tidy_repo "${marker%/.git}" </dev/null || failed=1
+done < <(find . -name .git -type d -prune -print0)
+
+rebase_args=(--cwd "$scan_dir")
+"$auto_cleanup" && rebase_args+=(--auto-cleanup)
+"$dry_run" && rebase_args+=(--dry-run)
+"$gsl_root/bin/gsl-rebase" "${rebase_args[@]}" || failed=1
+exit "$failed"
