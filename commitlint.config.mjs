@@ -1,3 +1,5 @@
+const dependabotCoAuthor = 'Co-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>';
+
 export default {
   extends: ['@commitlint/config-conventional'],
   defaultIgnores: false,
@@ -10,7 +12,7 @@ export default {
           if (length >= 120) {
             errors.push(`line ${index + 1}: ${length} characters; use fewer than 120`);
           }
-          if (/^\s*co-authored-by\s*:/iu.test(line)) {
+          if (/^\s*co-authored-by\s*:/iu.test(line) && line !== dependabotCoAuthor) {
             errors.push(`line ${index + 1}: remove the Co-authored-by trailer`);
           }
         }

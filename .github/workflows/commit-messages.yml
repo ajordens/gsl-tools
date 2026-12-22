@@ -3,7 +3,7 @@ name: Commit messages
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ["main"]
 
 permissions:
   contents: read
@@ -21,6 +21,7 @@ jobs:
           node-version: '22'
           package-manager-cache: false
       - run: npm ci --ignore-scripts
+      - run: npm run test:commits
       - name: Check commit messages
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}

@@ -1,0 +1,178 @@
+#!/usr/bin/env node
+
+const { execFileSync } = require('node:child_process');
+const { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { dirname, join } = require('node:path');
+const { parseArgs } = require('node:util');
+
+const source = join(__dirname, '..');
+const config = 'commitlint.config.mjs';
+const workflow = '.github/workflows/commit-messages.yml';
+
+function git(cwd, ...args) {
+  return execFileSync('git', ['--no-optional-locks', '-C', cwd, ...args], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }).replace(/\n$/u, '');
+}
+
+function defaultBranch(repo) {
+  try {
+    return git(repo, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').replace(/^origin\//u, '');
+  } catch {
+    throw new Error('Could not determine the default branch from origin/HEAD; pass --branch.');
+  }
+}
+
+function checkForOtherConfigs(repo, pkg) {
+  if (pkg?.commitlint !== undefined) throw new Error('Remove the competing Commitlint config in package.json first.');
+  const alternatives = [
+    'package.yaml', '.commitlintrc',
+    ...['json', 'yaml', 'yml', 'js', 'cjs', 'mjs', 'ts', 'cts', 'mts'].map((ext) => `.commitlintrc.${ext}`),
+    ...['js', 'cjs', 'ts', 'cts', 'mts'].map((ext) => `commitlint.config.${ext}`),
+  ];
+  for (const file of alternatives) {
+    if (lstatSync(join(repo, file), { throwIfNoEntry: false })) {
+      throw new Error(`Resolve the possible Commitlint config in ${file} first.`);
+    }
+  }
+}
+
+function renderWorkflow(repo, branch, pkg) {
+  git(repo, 'check-ref-format', `refs/heads/${branch}`);
+  if (pkg?.scripts?.['lint:commits'] !== 'commitlint') {
+    throw new Error('Set scripts.lint:commits to "commitlint" in package.json before stamping the workflow.');
+  }
+
+  const packageManager = pkg.packageManager ?? 'npm';
+  let manager = 'npm';
+  let install = '      - run: npm ci --ignore-scripts';
+  if (!/^npm(?:@.+)?$/u.test(packageManager)) {
+    const version = /^pnpm@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+sha\d+\.[0-9a-f]+)?$/u.exec(packageManager)?.[1];
+    if (!version) throw new Error('Use npm or set a pinned pnpm version in package.json packageManager.');
+    manager = 'pnpm';
+    let filter = '';
+    if (lstatSync(join(repo, 'pnpm-workspace.yaml'), { throwIfNoEntry: false })) {
+      if (typeof pkg.name !== 'string' || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/u.test(pkg.name)) {
+        throw new Error('A pnpm workspace requires a valid root package name for the CI install filter.');
+      }
+      filter = ` --filter ${pkg.name}`;
+    }
+    install = [
+      '      - run: corepack enable',
+      `      - run: corepack prepare pnpm@${version} --activate`,
+      `      - run: pnpm install --frozen-lockfile --ignore-scripts${filter}`,
+    ].join('\n');
+  }
+  const lockfiles = manager === 'npm' ? ['package-lock.json', 'npm-shrinkwrap.json'] : ['pnpm-lock.yaml'];
+  if (!lockfiles.some((file) => lstatSync(join(repo, file), { throwIfNoEntry: false })?.isFile())) {
+    throw new Error(`Expected ${lockfiles.join(' or ')}.`);
+  }
+  const test = pkg.scripts['test:commits'] ? `      - run: ${manager} run test:commits\n` : '';
+  const lint = manager === 'npm' ? 'npm run lint:commits --' : 'pnpm run lint:commits';
+
+  const branchFilter = branch.replace(/[+!]/gu, '\\$&');
+  let contents = readFileSync(join(source, workflow), 'utf8');
+  for (const [anchor, replacement] of [
+    ['    branches: ["main"]', `    branches: [${JSON.stringify(branchFilter)}]`],
+    ['      - run: npm ci --ignore-scripts', install],
+    ['      - run: npm run test:commits\n', test],
+    ['npm run lint:commits --', lint],
+  ]) {
+    if (!contents.includes(anchor)) throw new Error(`Missing workflow template line: ${anchor.trim()}`);
+    contents = contents.replace(anchor, () => replacement);
+  }
+  return contents;
+}
+
+function destination(repo, file) {
+  let path = repo;
+  let stat;
+  for (const component of file.split('/')) {
+    path = join(path, component);
+    stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) throw new Error(`Refusing to write through a symlink: ${path}`);
+  }
+  if (stat && !stat.isFile()) throw new Error(`Not a regular file: ${path}`);
+  return { path, current: stat ? readFileSync(path, 'utf8') : undefined };
+}
+
+function stamp(path, contents, exists) {
+  mkdirSync(dirname(path), { recursive: true });
+  if (!exists) {
+    writeFileSync(path, contents, { flag: 'wx' });
+    return;
+  }
+  const temp = mkdtempSync(join(dirname(path), '.gsl-policy-'));
+  try {
+    const staged = join(temp, 'policy');
+    writeFileSync(staged, contents);
+    renameSync(staged, path);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+function main() {
+  const { values: options } = parseArgs({ options: {
+    cwd: { type: 'string', default: '.' },
+    branch: { type: 'string' },
+    'config-only': { type: 'boolean' },
+    'dry-run': { type: 'boolean' },
+    'install-hook': { type: 'boolean' },
+    replace: { type: 'boolean' },
+    help: { type: 'boolean', short: 'h' },
+  } });
+  if (options.help) {
+    console.log(`Usage: gsl-sync-commit-policy [--cwd DIR] [--branch BRANCH] [--config-only] [--dry-run] [--replace] [--install-hook]
+
+Stamp the Commitlint config and GitHub Actions workflow from gsl-tools. No GitHub settings are changed.
+  --branch BRANCH  Use BRANCH instead of the default branch recorded in origin/HEAD.
+  --config-only    Leave the target workflow untouched.
+  --dry-run        Report changes without writing files or installing a hook.
+  --replace        Allow replacement of differing, clean tracked files.
+  --install-hook   Run gsl-install-commit-msg-hook after stamping files.`);
+    return;
+  }
+
+  const repo = git(options.cwd, 'rev-parse', '--show-toplevel');
+  const manifest = join(repo, 'package.json');
+  const pkg = lstatSync(manifest, { throwIfNoEntry: false }) && JSON.parse(readFileSync(manifest, 'utf8'));
+  checkForOtherConfigs(repo, pkg);
+  const files = [[config, readFileSync(join(source, config), 'utf8')]];
+  if (!options['config-only']) files.push([workflow, renderWorkflow(repo, options.branch ?? defaultBranch(repo), pkg)]);
+
+  const updates = [];
+  for (const [file, contents] of files) {
+    const { path, current } = destination(repo, file);
+    if (current === contents) continue;
+    const exists = current !== undefined;
+    const index = git(repo, 'ls-files', '-v', '--', file);
+    const status = git(repo, 'status', '--porcelain=v1', '--', file);
+    if (status || (index && (!exists || !index.startsWith('H ')))) {
+      throw new Error(`Refusing to write ${file} with uncommitted changes or a protected index entry.`);
+    }
+    if (exists && !index) throw new Error(`Refusing to replace untracked ${file}.`);
+    if (exists && !options.replace) throw new Error(`${file} differs; inspect it before retrying with --replace.`);
+    updates.push({ file, path, contents, exists });
+  }
+
+  if (!updates.length) console.log('Already up to date.');
+  for (const { file, path, contents, exists } of updates) {
+    if (options['dry-run']) console.log(`Would ${exists ? 'replace' : 'create'} ${file}`);
+    else {
+      stamp(path, contents, exists);
+      console.log(`${exists ? 'Updated' : 'Created'} ${file}`);
+    }
+  }
+  if (options['install-hook']) {
+    if (options['dry-run']) console.log('Would run gsl-install-commit-msg-hook.');
+    else execFileSync(join(source, 'bin/gsl-install-commit-msg-hook'), ['--cwd', repo], { stdio: 'inherit' });
+  }
+}
+
+try {
+  main();
+} catch (error) {
+  console.error(error.stderr?.toString().trim() || error.message);
+  process.exitCode = 1;
+}
