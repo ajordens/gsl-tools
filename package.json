@@ -2,7 +2,8 @@
   "name": "gsl-tools",
   "private": true,
   "scripts": {
-    "lint:commits": "commitlint"
+    "lint:commits": "commitlint",
+    "test:commits": "node --test tests/commit-message-policy.test.mjs tests/gsl-sync-commit-policy.test.mjs"
   },
   "devDependencies": {
     "@commitlint/cli": "21.3.0",
