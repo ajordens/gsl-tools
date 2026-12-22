@@ -7,7 +7,7 @@ Small command-line tools for Graystone Labs. `./setup.sh` links every executable
 
 - `gsl-install-commit-msg-hook [--cwd DIR] [--dry-run]` installs a per-repository `commit-msg` hook that runs the repository-local Commitlint config. Run it only when policy files and dependencies are present in every linked worktree; it refuses incomplete worktrees, custom hook paths, and unmanaged hooks.
 
-- `gsl-sync-commit-policy [--cwd DIR] [--branch BRANCH] [--config-only] [--dry-run] [--replace] [--install-hook]` copies the canonical Commitlint config and renders the commit-message workflow for the target repository. It uses the local `origin/HEAD` unless you specify `--branch`. It does not change GitHub settings.
+- `gsl-sync [--cwd DIR] [--dry-run] [--enable-policy-sync] [--enable-hook-installation] [--enable-ruleset]` selects policy synchronization, local hook installation, and GitHub ruleset activation independently. Combine action flags to run only those selected actions in policy, hook, ruleset order; with no action flags, `gsl-sync` opens the interactive menu.
 
 The cleanup tools ask before deleting when a terminal is available, report only when there is none, and delete without asking only with `--auto-cleanup`. `--dry-run` changes nothing.
 
@@ -15,9 +15,13 @@ The cleanup tools ask before deleting when a terminal is available, report only 
 
 Set up the target repository with exact `@commitlint/cli` and `@commitlint/config-conventional` dev dependencies, a `"lint:commits": "commitlint"` package script, and a committed npm or pnpm lockfile. For pnpm, pin `packageManager` in `package.json`. The generated workflow uses the declared package manager and runs `test:commits` if the target defines it.
 
-Run `gsl-sync-commit-policy --cwd /path/to/repo --dry-run` first. Omit `--dry-run` to write the files. For repos with an existing workflow, use `--config-only` to refresh just the policy. Use `--replace` only after reviewing differences. The tool preserves local changes and refuses to replace untracked files or write through symlinks. Resolve competing Commitlint configs before stamping. Install the hook with `--install-hook` or run `gsl-install-commit-msg-hook` separately after installing dependencies in every linked worktree.
+Run `gsl-sync --cwd /path/to/repo --dry-run` and use [gum](https://github.com/charmbracelet/gum) to select steps. Use `--enable-policy-sync` or `--enable-hook-installation` to select either local action without the menu, or combine them with `--enable-ruleset`. The tool runs only selected actions and does not select prerequisite actions for you. With no action flags, the interactive menu remains available; without a terminal, pass at least one action flag. The workflow uses the local `origin/HEAD` unless you specify `--branch`. Use `--config-only` to refresh the policy without replacing a repo-specific workflow. Use `--replace` only after reviewing differences. These options require policy synchronization to be selected. The tool preserves local changes and refuses to replace untracked files or write through symlinks. Resolve competing Commitlint configs before syncing. Install dependencies in every linked worktree before installing the hook.
 
-To require the check, import [the ruleset JSON](templates/commit-messages-ruleset.json) under **Settings → Rules → Rulesets** where GitHub supports it. The template is disabled on import. Confirm that GitHub Actions has reported `commit-messages` on a pull request targeting the default branch, then review and enable the ruleset. It does not grant a Dependabot bypass.
+Use `gsl-sync --cwd /path/to/repo --enable-policy-sync --enable-hook-installation --enable-ruleset` to run all three actions in order. Add `--dry-run` to preview without writes. If the GitHub step fails, completed local steps stay in place.
+
+Use `gsl-sync --cwd /path/to/repo --enable-ruleset` to activate the ruleset without local changes. This requires an authenticated `gh` CLI with repository administration access and ruleset support on the repository's GitHub plan. The `origin` fetch and push URLs must identify the same GitHub.com repo. The workflow must be active on GitHub, and GitHub must link a passing `commit-messages` run from the last seven days to a pull request targeting the default branch. If the run is no longer linked, run the check on an open pull request. The command activates a matching imported ruleset or creates it if absent. It does not replace customized or inherited rulesets.
+
+For manual setup, import [the disabled ruleset JSON](templates/commit-messages-ruleset.json) under **Settings → Rules → Rulesets**, then enable it when the check is ready. It does not grant a Dependabot bypass.
 
 ## Tests
 

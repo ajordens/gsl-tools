@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "lint:commits": "commitlint",
-    "test:commits": "node --test tests/commit-message-policy.test.mjs tests/gsl-sync-commit-policy.test.mjs"
+    "test:commits": "node --test tests/commit-message-policy.test.mjs tests/gsl-sync.test.mjs tests/gsl-sync-ruleset.test.mjs"
   },
   "devDependencies": {
     "@commitlint/cli": "21.3.0",
