@@ -4,24 +4,28 @@ set -o pipefail
 
 usage() {
     printf '%s\n' \
-        'Usage: gsl-rebase [--cwd DIR] [--auto-cleanup] [--dry-run]' \
+        'Usage: gsl-rebase [--cwd DIR] [--auto-cleanup] [--stash-dirty|--no-stash-dirty] [--dry-run]' \
         '' \
         'Scan Git checkouts at and below the selected directory.' \
-        'Fetch remote-tracking refs, then rebase eligible clean feature checkouts onto remote main.' \
-        'Push each rebased or locally-ahead feature branch with an explicit force-with-lease.' \
+        'Fetch remote-tracking refs, then rebase eligible feature checkouts onto remote main.' \
+        'Dirty checkouts are updated locally by default without pushing.' \
+        'Push each rebased or locally-ahead clean feature branch with an explicit force-with-lease.' \
         'Check local and remote branches against the default branch on origin' \
         '(or the sole remote if there is no origin). Skip checked-out branches.' \
         'Recognize Git ancestry and, with authenticated gh, GitHub.com merged PRs.' \
         '' \
         '  --cwd DIR       Scan DIR instead of the current directory.' \
         '  --auto-cleanup  Delete verified merged branches locally and remotely without prompting.' \
-        '  --dry-run       Fetch and report planned changes without rebasing, pushing, or deleting branches.' \
+        '  --stash-dirty     Enable local-only updates for eligible dirty checkouts (default).' \
+        '  --no-stash-dirty  Skip dirty checkouts without stashing or rebasing.' \
+        '  --dry-run         Fetch and report planned changes without rebasing, pushing, or deleting branches.' \
         '' \
         'Without a terminal, report cleanup candidates but do not delete unless --auto-cleanup is set.'
 }
 
 scan_dir=.
 auto_cleanup=false
+stash_dirty=true
 dry_run=false
 while (( $# )); do
     case "$1" in
@@ -34,6 +38,8 @@ while (( $# )); do
             shift
             ;;
         --auto-cleanup) auto_cleanup=true ;;
+        --stash-dirty) stash_dirty=true ;;
+        --no-stash-dirty) stash_dirty=false ;;
         --dry-run) dry_run=true ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
@@ -90,6 +96,465 @@ worktree_locked() {
     return 1
 }
 
+stash_stack() {
+    local entries
+    if entries=$(git reflog show --format='%H' refs/stash 2>/dev/null); then
+        printf '%s\n' "$entries"
+    elif ! git show-ref --verify --quiet refs/stash; then
+        printf '\n'
+    else
+        return 1
+    fi
+}
+
+stash_oid_for_message() {
+    local entries oid subject found='' matches=0
+    entries=$(git reflog show --format='%H%x09%gs' refs/stash 2>/dev/null) || return 1
+    while IFS=$'\t' read -r oid subject; do
+        [[ -n "$oid" && "$subject" == *"$1"* ]] || continue
+        found=$oid
+        matches=$((matches + 1))
+    done <<< "$entries"
+    (( matches == 1 )) || return 1
+    printf '%s\n' "$found"
+}
+
+dirty_snapshot() {
+    local listing path mode status
+    # Rebase changes blob IDs and hunk offsets, so compare patch content rather than diff metadata.
+    listing=$(mktemp "${TMPDIR:-/tmp}/gsl-rebase-untracked.XXXXXX") || return 1
+    if ! git ls-files --others --exclude-standard -z > "$listing"; then
+        rm -f -- "$listing"
+        return 1
+    fi
+    {
+        printf 'status\0'
+        git status --porcelain=v1 --untracked-files=all --ignore-submodules=none --no-renames || exit 1
+        printf '\0index\0'
+        git diff --cached --binary --no-ext-diff --no-textconv --no-renames --unified=0 HEAD |
+            awk '!/^index / && !/^@@/' || exit 1
+        printf '\0worktree\0'
+        git diff --binary --no-ext-diff --no-textconv --no-renames --unified=0 |
+            awk '!/^index / && !/^@@/' || exit 1
+        printf '\0untracked\0'
+        while IFS= read -r -d '' path; do
+            [[ -e "$path" || -L "$path" ]] || exit 1
+            if [[ -L "$path" ]]; then
+                printf 'link\0%s\0' "$path"
+                readlink -- "$path" | shasum -a 256 || exit 1
+            elif [[ -f "$path" ]]; then
+                [[ -x "$path" ]] && mode=executable || mode=regular
+                printf '%s\0%s\0' "$mode" "$path"
+                shasum -a 256 < "$path" || exit 1
+            else
+                printf 'other\0%s\0' "$path"
+            fi
+        done < "$listing"
+    } | shasum -a 256 | awk '{print $1}'
+    status=$?
+    rm -f -- "$listing"
+    return "$status"
+}
+
+recovery_field() {
+    local file=$1 wanted=$2 key value
+    [[ -f "$file" ]] || return 1
+    while IFS='=' read -r key value; do
+        if [[ "$key" == "$wanted" ]]; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+    done < "$file"
+    return 1
+}
+
+write_dirty_state() {
+    local tmp=$dirty_lock_dir/state.$$
+    {
+        printf 'phase=%s\n' "$dirty_phase"
+        printf 'id=%s\n' "$dirty_id"
+        printf 'message=%s\n' "$stash_message"
+        printf 'oid=%s\n' "$stash_oid"
+        printf 'ref=%s\n' "$stash_ref"
+        printf 'branch=%s\n' "$branch"
+        printf 'local_ref=%s\n' "$local_ref"
+        printf 'pre_tip=%s\n' "$pre_tip"
+        printf 'base_ref=%s\n' "$base_ref"
+        printf 'snapshot=%s\n' "$dirty_snapshot_before"
+    } > "$tmp" || return 1
+    mv -f -- "$tmp" "$dirty_lock_dir/state"
+}
+
+report_dirty_recovery() {
+    local reason=$1 checkout=$2 oid=$3 ref=$4 message=$5 phase=$6 command_ref
+    printf 'Dirty update stopped for %s during %s: %s\n' "$checkout" "$phase" "$reason" >&2
+    printf 'Recovery lock remains at %s; remove it only after recovery is complete.\n' "$dirty_lock_dir" >&2
+    if [[ -n "$oid" ]]; then
+        command_ref=$ref
+        [[ -n "$command_ref" ]] || command_ref=$oid
+        printf 'Preserved stash OID %s; exact reference %s. Recovery record: %s\n' \
+            "$oid" "${ref:-unavailable; use the OID}" "$dirty_lock_dir/state" >&2
+        if [[ "$phase" == restoring || "$phase" == verifying || "$phase" == restored ]]; then
+            printf 'Restoration may have started or completed. Inspect the worktree and recovery record before applying the stash again.\n' >&2
+        else
+            printf 'After reviewing git status and resolving any active Git operation, restore with: git -C %q stash apply --index %q\n' \
+                "$checkout" "$command_ref" >&2
+        fi
+    else
+        printf 'Stash identity is not yet recorded. Inspect exact message %q with: git -C %q reflog show --format="%%H %%gs" refs/stash | grep -F %q\n' \
+            "$message" "$checkout" "$message" >&2
+        printf 'Recovery record: %s\n' "$dirty_lock_dir/state" >&2
+    fi
+}
+
+report_existing_dirty_lock() {
+    local checkout=$1 state=$2 phase oid ref message command_ref id ref_oid
+    phase=$(recovery_field "$state" phase 2>/dev/null) || phase=unknown
+    oid=$(recovery_field "$state" oid 2>/dev/null) || oid=''
+    ref=$(recovery_field "$state" ref 2>/dev/null) || ref=''
+    message=$(recovery_field "$state" message 2>/dev/null) || message=''
+    id=$(recovery_field "$state" id 2>/dev/null) || id=''
+    if [[ -z "$oid" && -n "$id" ]]; then
+        ref=refs/gsl-rebase/stash-dirty/$id
+        if ! oid=$(git rev-parse --verify "$ref^{commit}" 2>/dev/null); then
+            oid=''
+            ref=''
+        fi
+    fi
+    if [[ -n "$ref" ]]; then
+        ref_oid=$(git rev-parse --verify "$ref^{commit}" 2>/dev/null) || ref_oid=''
+        [[ "$ref_oid" == "$oid" ]] || ref=''
+    fi
+    if [[ -z "$oid" && -n "$message" ]]; then
+        oid=$(stash_oid_for_message "$message") || oid=''
+    fi
+    printf 'Skip checkout: dirty-update recovery lock exists at %s (phase %s).\n' "$dirty_lock_dir" "$phase" >&2
+    if [[ -n "$oid" ]]; then
+        command_ref=$ref
+        [[ -n "$command_ref" ]] || command_ref=$oid
+        printf 'Preserved stash OID %s; exact reference %s.\n' \
+            "$oid" "${ref:-unavailable; use the OID}" >&2
+        if [[ "$phase" == restoring || "$phase" == verifying || "$phase" == restored ]]; then
+            printf 'Restoration may have started or completed. Inspect the worktree and recovery record before applying the stash again.\n' >&2
+        else
+            printf 'After reviewing git status and resolving any active Git operation, restore with: git -C %q stash apply --index %q\n' \
+                "$checkout" "$command_ref" >&2
+        fi
+    elif [[ -n "$message" ]]; then
+        printf 'Stash identity is uncertain. Inspect exact message %q with: git -C %q reflog show --format="%%H %%gs" refs/stash | grep -F %q\n' \
+            "$message" "$checkout" "$message" >&2
+    else
+        printf 'Inspect the recovery record before retrying: %s\n' "$state" >&2
+    fi
+}
+
+run_rebase_action() {
+    local log_path=$1
+    shift
+    if [[ -n "$log_path" ]]; then
+        if LC_ALL=C GIT_EDITOR=true git -c rerere.enabled=true -c rerere.autoupdate=true rebase "$@" > "$log_path" 2>&1; then
+            rebase_output=$(<"$log_path")
+            return 0
+        fi
+        rebase_output=$(<"$log_path")
+        return 1
+    fi
+    if rebase_output=$(LC_ALL=C GIT_EDITOR=true git -c rerere.enabled=true -c rerere.autoupdate=true rebase "$@" 2>&1); then
+        return 0
+    fi
+    return 1
+}
+
+rebase_with_rerere() {
+    local base_ref=$1 local_ref=$2 pre_tip=$3 recovery_dir=${4:-}
+    local rebase_log='' continue_log='' abort_log='' unresolved current_ref current_tip current_status
+    if [[ -n "$recovery_dir" ]]; then
+        dirty_phase=rebasing
+        if ! write_dirty_state; then
+            rebase_output='Could not persist the rebase phase.'
+            return 1
+        fi
+        rebase_log=$recovery_dir/rebase.out
+        continue_log=$recovery_dir/continue.out
+        abort_log=$recovery_dir/abort.out
+    fi
+    if run_rebase_action "$rebase_log" --no-autostash --no-update-refs --rebase-merges "$base_ref"; then
+        [[ -z "$rebase_output" ]] || printf '%s\n' "$rebase_output"
+        return 0
+    fi
+
+    while :; do
+        [[ -z "$rebase_output" ]] || printf '%s\n' "$rebase_output" >&2
+        unresolved=$(git ls-files -u) || unresolved=index-check-failed
+        if operation_in_progress && [[ -z "$unresolved" && "$rebase_output" == *'using previous resolution.'* ]]; then
+            if [[ -n "$recovery_dir" ]]; then
+                dirty_phase=rerere-continue
+                if ! write_dirty_state; then
+                    rebase_output='Could not persist the rerere continuation phase.'
+                    return 1
+                fi
+            fi
+            if run_rebase_action "$continue_log" --continue; then
+                [[ -z "$rebase_output" ]] || printf '%s\n' "$rebase_output"
+                return 0
+            fi
+            continue
+        fi
+        if operation_in_progress; then
+            if [[ -n "$recovery_dir" ]]; then
+                dirty_phase=aborting-rebase
+                if ! write_dirty_state; then
+                    rebase_output='Could not persist the rebase-abort phase.'
+                    return 1
+                fi
+            fi
+            if run_rebase_action "$abort_log" --abort; then
+                current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
+                current_tip=$(git rev-parse --verify HEAD 2>/dev/null) || current_tip=''
+                current_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || current_status=abort-status-error
+                if [[ "$current_ref" == "$local_ref" && "$current_tip" == "$pre_tip" && -z "$current_status" ]]; then
+                    rebase_output='Rebase failed and was aborted; checkout is unchanged.'
+                else
+                    rebase_output='Rebase failed and was aborted, but checkout state could not be verified.'
+                fi
+            else
+                rebase_output='Rebase conflict could not be aborted; inspect the active rebase before restoring the stash.'
+            fi
+        else
+            rebase_output='Rebase failed without an active rebase; inspect checkout before restoring the stash.'
+        fi
+        return 1
+    done
+}
+
+record_dirty_stash() {
+    local found
+    found=$(stash_oid_for_message "$stash_message") || return 1
+    stash_oid=$found
+    stash_ref=refs/gsl-rebase/stash-dirty/$dirty_id
+    if ! printf 'create %s %s\n' "$stash_ref" "$stash_oid" | git update-ref --stdin; then
+        stash_ref=''
+        return 1
+    fi
+    [[ $(git rev-parse --verify "$stash_ref^{commit}" 2>/dev/null) == "$stash_oid" ]] || return 1
+    dirty_phase=stashed
+    write_dirty_state
+}
+
+remove_dirty_lock() {
+    rm -f -- "$dirty_lock_dir/state" "$dirty_lock_dir/stash-before" "$dirty_lock_dir/stash.out" \
+        "$dirty_lock_dir/rebase.out" "$dirty_lock_dir/continue.out" "$dirty_lock_dir/abort.out" \
+        "$dirty_lock_dir/restore.out" "$dirty_lock_dir/index-restore.out"
+    rmdir -- "$dirty_lock_dir"
+}
+
+dirty_update_interrupted() {
+    local signal=$1 found current_snapshot current_stack
+    trap - INT TERM HUP
+    if [[ -z "$stash_oid" && -n "$stash_message" ]]; then
+        found=$(stash_oid_for_message "$stash_message") || found=''
+        if [[ -n "$found" ]]; then
+            if ! record_dirty_stash; then
+                stash_oid=$found
+                stash_ref=''
+            fi
+        else
+            current_snapshot=$(dirty_snapshot) || current_snapshot=''
+            current_stack=$(stash_stack) || current_stack=''
+            if [[ -n "$dirty_snapshot_before" && "$current_snapshot" == "$dirty_snapshot_before" &&
+                "$current_stack" == "$stash_before" ]]; then
+                remove_dirty_lock
+                printf 'Interrupted during stash preparation for %s; checkout and stash stack are unchanged.\n' "$checkout" >&2
+                exit 128
+            fi
+        fi
+    fi
+    report_dirty_recovery "interrupted by $signal" "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+    exit 128
+}
+
+dirty_update() {
+    local checkout=$1 current_status current_ref current_tip current_snapshot stash_before expected_stack
+    local stash_output rebase_output rebased_tip post_snapshot
+    local found
+
+    dirty_mode_used=true
+    git_dir=$(git rev-parse --absolute-git-dir) || return 1
+    checkout=$(git rev-parse --show-toplevel) || return 1
+    dirty_lock_dir=$git_dir/gsl-rebase-stash-dirty.lock
+    if [[ -e "$dirty_lock_dir" ]]; then
+        report_existing_dirty_lock "$checkout" "$dirty_lock_dir/state"
+        return 1
+    fi
+    if ! mkdir "$dirty_lock_dir"; then
+        printf 'Skip checkout: could not acquire dirty-update lock at %s.\n' "$dirty_lock_dir" >&2
+        return 1
+    fi
+
+    dirty_id=$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM
+    stash_message=gsl-rebase-stash-dirty:$dirty_id
+    stash_oid=''
+    stash_ref=''
+    dirty_phase=preparing
+    current_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || current_status=status-check-failed
+    current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
+    current_tip=$(git rev-parse --verify HEAD 2>/dev/null) || current_tip=''
+    if [[ "$current_status" == status-check-failed || -z "$current_status" ||
+        "$current_ref" != "$local_ref" || "$current_tip" != "$pre_tip" ]] || git_operation_active || worktree_locked; then
+        printf 'Skip checkout: %s changed, became active, or was locked before stashing.\n' "$branch" >&2
+        remove_dirty_lock
+        return 0
+    fi
+    if git status --porcelain=v2 --untracked-files=all --ignore-submodules=none |
+        awk '$1 == "1" && $3 ~ /^S/ && substr($3, 3) ~ /[MU]/ { found = 1 } END { exit !found }'; then
+        printf 'Skip checkout: dirty submodule contents cannot be safely stashed from %s.\n' "$checkout" >&2
+        remove_dirty_lock
+        return 0
+    fi
+    dirty_snapshot_before=$(dirty_snapshot) || dirty_snapshot_before=''
+    stash_before=$(stash_stack) || stash_before='stash-stack-check-failed'
+    if [[ -z "$dirty_snapshot_before" || "$stash_before" == stash-stack-check-failed ]]; then
+        printf 'Could not record the dirty snapshot or pre-existing stash identities for %s.\n' "$checkout" >&2
+        remove_dirty_lock
+        return 1
+    fi
+    printf '%s\n' "$stash_before" > "$dirty_lock_dir/stash-before" || {
+        printf 'Could not record pre-existing stash identities for %s.\n' "$checkout" >&2
+        remove_dirty_lock
+        return 1
+    }
+    write_dirty_state || {
+        printf 'Could not persist dirty-update recovery context for %s.\n' "$checkout" >&2
+        remove_dirty_lock
+        return 1
+    }
+    trap 'dirty_update_interrupted INT' INT
+    trap 'dirty_update_interrupted TERM' TERM
+    trap 'dirty_update_interrupted HUP' HUP
+
+    dirty_phase=creating-stash
+    if ! write_dirty_state; then
+        report_dirty_recovery 'could not persist the stash phase' "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    fi
+    if git stash push --include-untracked --message "$stash_message" > "$dirty_lock_dir/stash.out" 2>&1; then
+        stash_output=$(<"$dirty_lock_dir/stash.out")
+        [[ -z "$stash_output" ]] || printf '%s\n' "$stash_output"
+    else
+        stash_output=$(<"$dirty_lock_dir/stash.out")
+        found=$(stash_oid_for_message "$stash_message") || found=''
+        if [[ -n "$found" ]]; then
+            record_dirty_stash || {
+                stash_oid=$found
+                stash_ref=''
+            }
+            report_dirty_recovery "stash creation returned failure: $stash_output" "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+            return 1
+        fi
+        current_snapshot=$(dirty_snapshot) || current_snapshot=''
+        current_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || current_status=status-check-failed
+        current_stack=$(stash_stack) || current_stack='stash-stack-check-failed'
+        if [[ "$current_snapshot" == "$dirty_snapshot_before" && -n "$current_status" && "$current_stack" == "$stash_before" ]]; then
+            remove_dirty_lock
+            printf 'Stash creation failed for %s; checkout and pre-existing stashes are unchanged: %s\n' "$checkout" "$stash_output" >&2
+            return 1
+        fi
+        report_dirty_recovery "stash creation outcome is uncertain: $stash_output" "$checkout" '' '' "$stash_message" "$dirty_phase"
+        return 1
+    fi
+
+    if ! record_dirty_stash; then
+        report_dirty_recovery 'stash was created but exact recovery reference could not be recorded' "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    fi
+    expected_stack=$stash_oid
+    [[ -z "$stash_before" ]] || expected_stack+=$'\n'$stash_before
+    current_stack=$(stash_stack) || current_stack='stash-stack-check-failed'
+    current_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || current_status=status-check-failed
+    current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
+    current_tip=$(git rev-parse --verify HEAD 2>/dev/null) || current_tip=''
+    if [[ "$current_stack" != "$expected_stack" || -n "$current_status" ||
+        "$current_ref" != "$local_ref" || "$current_tip" != "$pre_tip" ]] || git_operation_active || worktree_locked; then
+        report_dirty_recovery 'stash creation or checkout state could not be verified' "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    fi
+
+    if ! rebase_with_rerere "$base_ref" "$local_ref" "$pre_tip" "$dirty_lock_dir"; then
+        report_dirty_recovery "$rebase_output" "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    fi
+
+    current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
+    rebased_tip=$(git rev-parse --verify HEAD 2>/dev/null) || rebased_tip=''
+    current_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || current_status=post-rebase-status-error
+    if [[ "$current_ref" != "$local_ref" || -z "$rebased_tip" || -n "$current_status" ]] || git_operation_active || worktree_locked; then
+        report_dirty_recovery 'rebased checkout is not clean and stable' "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    fi
+    if ! git merge-base --is-ancestor "$base_tip" "$rebased_tip"; then
+        report_dirty_recovery 'rebased tip does not contain the observed upstream main' "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    fi
+
+    dirty_phase=restoring
+    write_dirty_state || {
+        report_dirty_recovery 'could not persist the restore phase' "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    }
+    if ! GIT_EDITOR=true git -c rerere.enabled=true -c rerere.autoupdate=true stash apply "$stash_ref" > "$dirty_lock_dir/restore.out" 2>&1; then
+        stash_output=$(<"$dirty_lock_dir/restore.out")
+        report_dirty_recovery "stash apply failed: $stash_output" "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    fi
+    stash_output=$(<"$dirty_lock_dir/restore.out")
+    [[ -z "$stash_output" ]] || printf '%s\n' "$stash_output"
+    # Restore the saved index patch separately; stash apply --index can reject non-overlapping upstream edits.
+    if ! git diff --quiet "$stash_oid^1" "$stash_oid^2"; then
+        if ! git diff --binary --no-ext-diff --no-textconv --no-renames "$stash_oid^1" "$stash_oid^2" |
+            git apply --cached --3way > "$dirty_lock_dir/index-restore.out" 2>&1; then
+            stash_output=$(<"$dirty_lock_dir/index-restore.out")
+            report_dirty_recovery "saved index patch failed to apply: $stash_output" \
+                "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+            return 1
+        fi
+    fi
+    dirty_phase=verifying
+    write_dirty_state || {
+        report_dirty_recovery 'could not persist the verification phase' "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    }
+    post_snapshot=$(dirty_snapshot) || post_snapshot=''
+    if [[ -z "$post_snapshot" || "$post_snapshot" != "$dirty_snapshot_before" ]]; then
+        report_dirty_recovery 'restored staged, unstaged, or untracked snapshot does not match the recorded snapshot' \
+            "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    fi
+    current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
+    current_tip=$(git rev-parse --verify HEAD 2>/dev/null) || current_tip=''
+    current_snapshot=$(dirty_snapshot) || current_snapshot=''
+    if [[ "$current_ref" != "$local_ref" || "$current_tip" != "$rebased_tip" ||
+        "$current_snapshot" != "$dirty_snapshot_before" ]] || git_operation_active || worktree_locked; then
+        report_dirty_recovery 'restored checkout changed before exact stash cleanup' \
+            "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    fi
+
+    dirty_phase=restored
+    write_dirty_state || {
+        report_dirty_recovery 'restore verified but could not persist the completed phase' "$checkout" "$stash_oid" "$stash_ref" "$stash_message" "$dirty_phase"
+        return 1
+    }
+    trap - INT TERM HUP
+    remove_dirty_lock || {
+        printf 'Restore verified for %s, but recovery lock cleanup failed at %s. Exact stash %s remains at %s.\n' \
+            "$checkout" "$dirty_lock_dir" "$stash_oid" "$stash_ref" >&2
+        return 1
+    }
+    printf 'Preserved stash OID %s; exact reference %s. Updated %s locally without pushing; restored staged, unstaged, and untracked changes.\n' \
+        "$stash_oid" "$stash_ref" "$branch"
+    return 0
+}
+
 protected_branch() {
     local branch=$1 default=$2 patterns pattern
     [[ -n "$default" && "$branch" == "$default" ]] && return 0
@@ -107,7 +572,15 @@ sync_current_branch() {
     local branch local_ref pre_tip remote_values merge_values remote merge upstream_ref expected_upstream
     local branch_push remote_push fetch_urls push_urls main_ref remote_ref base_ref base_tip
     local snapshot value ref default main_tip remote_tip stable attempt needs_rebase
-    local status current_ref current_tip rebased_tip rebase_output unresolved rebase_ok
+    local status current_ref current_tip rebased_tip rebase_output checkout git_dir dirty_lock_dir
+
+    git_dir=$(git rev-parse --absolute-git-dir) || return 1
+    checkout=$(git rev-parse --show-toplevel) || return 1
+    dirty_lock_dir=$git_dir/gsl-rebase-stash-dirty.lock
+    if [[ -e "$dirty_lock_dir" ]]; then
+        report_existing_dirty_lock "$checkout" "$dirty_lock_dir/state"
+        return 1
+    fi
 
     if ! branch=$(git symbolic-ref --quiet --short HEAD); then
         printf 'Skip rebase and push: detached HEAD.\n'
@@ -224,6 +697,13 @@ sync_current_branch() {
     fi
 
     if "$dry_run"; then
+        if "$stash_dirty"; then
+            status=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || return 1
+            if [[ -n "$status" && "$needs_rebase" == true ]]; then
+                printf 'Would stash, rebase %s onto %s/main, and restore changes locally; no push or deletion.\n' "$branch" "$remote"
+                return 0
+            fi
+        fi
         if ! "$needs_rebase" && [[ "$pre_tip" == "$remote_tip" ]]; then
             printf '%s already contains upstream main and matches %s.\n' "$branch" "$remote_ref"
         elif "$needs_rebase"; then
@@ -234,54 +714,33 @@ sync_current_branch() {
         return 0
     fi
 
-    status=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || return 1
+    status=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || return 1
     current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
     current_tip=$(git rev-parse --verify HEAD 2>/dev/null) || current_tip=''
-    if git_operation_active || [[ -n "$status" || "$current_ref" != "$local_ref" || "$current_tip" != "$pre_tip" ]]; then
+    if git_operation_active || [[ "$current_ref" != "$local_ref" || "$current_tip" != "$pre_tip" ]]; then
         printf 'Skip rebase and push: %s changed or became active during inspection.\n' "$branch"
         return 0
+    fi
+    if [[ -n "$status" ]]; then
+        if ! "$stash_dirty"; then
+            printf 'Skip rebase and push: %s became dirty during inspection.\n' "$branch"
+            return 0
+        fi
+        dirty_mode_used=true
+        if [[ "$needs_rebase" != true ]]; then
+            printf '%s already contains upstream main; leaving dirty checkout unchanged without pushing.\n' "$branch"
+            return 0
+        fi
+        dirty_update "$(git rev-parse --show-toplevel)"
+        return $?
     fi
 
     if "$needs_rebase"; then
         printf 'Rebasing %s onto %s/main.\n' "$branch" "$remote"
-        rebase_ok=false
-        if rebase_output=$(LC_ALL=C GIT_EDITOR=true git -c rerere.enabled=true -c rerere.autoupdate=true rebase \
-            --no-autostash --no-update-refs --rebase-merges "$base_ref" 2>&1); then
-            [[ -z "$rebase_output" ]] || printf '%s\n' "$rebase_output"
-            rebase_ok=true
-        else
-            while :; do
-                printf '%s\n' "$rebase_output" >&2
-                unresolved=$(git ls-files -u) || unresolved=index-check-failed
-                if operation_in_progress && [[ -z "$unresolved" && "$rebase_output" == *'using previous resolution.'* ]]; then
-                    if rebase_output=$(LC_ALL=C GIT_EDITOR=true git -c rerere.enabled=true -c rerere.autoupdate=true \
-                        rebase --continue 2>&1); then
-                        [[ -z "$rebase_output" ]] || printf '%s\n' "$rebase_output"
-                        rebase_ok=true
-                        break
-                    fi
-                    continue
-                fi
-                if operation_in_progress; then
-                    if git rebase --abort; then
-                        current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
-                        current_tip=$(git rev-parse --verify HEAD 2>/dev/null) || current_tip=''
-                        status=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || status=abort-status-error
-                        if [[ "$current_ref" == "$local_ref" && "$current_tip" == "$pre_tip" && -z "$status" ]]; then
-                            printf 'Rebase failed and was aborted; checkout is unchanged.\n' >&2
-                        else
-                            printf 'Rebase failed and was aborted, but checkout state could not be verified.\n' >&2
-                        fi
-                    else
-                        printf 'Rebase failed and could not be aborted. Check git status before retrying.\n' >&2
-                    fi
-                else
-                    printf 'Rebase failed without an active rebase to abort. Check git status before retrying.\n' >&2
-                fi
-                return 1
-            done
+        if ! rebase_with_rerere "$base_ref" "$local_ref" "$pre_tip"; then
+            printf '%s\n' "$rebase_output" >&2
+            return 1
         fi
-        "$rebase_ok" || return 1
     fi
 
     current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
@@ -358,7 +817,8 @@ clean_branches() {
 }
 
 sync_repo() (
-    local repo=$1 status
+    local repo=$1 status git_dir dirty_lock_dir
+    local dirty_mode_used=false
     cd -- "$repo" || return 1
     [[ $(git rev-parse --show-prefix 2>/dev/null) == '' &&
        $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]] || return 0
@@ -372,13 +832,28 @@ sync_repo() (
         printf 'Skip checkout: Git operation or lock in progress.\n'
         return 0
     fi
-    status=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || return 1
-    if [[ -n "$status" ]]; then
-        printf 'Skip checkout: dirty worktree.\n'
-        return 0
+    git_dir=$(git rev-parse --absolute-git-dir) || return 1
+    dirty_lock_dir=$git_dir/gsl-rebase-stash-dirty.lock
+    if [[ -e "$dirty_lock_dir" ]]; then
+        report_existing_dirty_lock "$(git rev-parse --show-toplevel)" "$dirty_lock_dir/state"
+        return 1
     fi
-    git fetch --all --prune --no-prune-tags --no-tags --no-recurse-submodules || return 1
-    sync_current_branch && clean_branches
+    status=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || return 1
+    if [[ -n "$status" ]]; then
+        if ! "$stash_dirty"; then
+            printf 'Skip checkout: dirty worktree.\n'
+            return 0
+        fi
+        dirty_mode_used=true
+    fi
+    if [[ -n "$status" ]]; then
+        git fetch --all --no-prune --no-prune-tags --no-tags --no-recurse-submodules || return 1
+    else
+        git fetch --all --prune --no-prune-tags --no-tags --no-recurse-submodules || return 1
+    fi
+    sync_current_branch || return 1
+    "$dirty_mode_used" && return 0
+    clean_branches
 )
 
 find . -name .git -prune -print0 | (

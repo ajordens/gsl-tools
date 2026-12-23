@@ -4,7 +4,7 @@ set -o pipefail
 
 usage() {
     printf '%s\n' \
-        'Usage: gsl-tidy [--cwd DIR] [--auto-cleanup] [--dry-run]' \
+        'Usage: gsl-tidy [--cwd DIR] [--auto-cleanup] [--stash-dirty|--no-stash-dirty] [--dry-run]' \
         '' \
         'Housekeeping for Git checkouts at and below the selected directory.' \
         'For each primary checkout, fetch and prune remote-tracking refs, then remove linked worktrees' \
@@ -13,18 +13,22 @@ usage() {
         'rebases eligible feature checkouts onto remote main, pushes with an explicit force-with-lease,' \
         'and deletes verified merged local and remote branches.' \
         'Merged means Git ancestry or, with authenticated gh, a merged GitHub.com PR for the exact tip.' \
-        'Worktrees that are dirty, locked, mid-operation, unmerged, or detached stay, and so do branches that' \
+        'Dirty worktrees are never removed; eligible ones are updated locally by default.' \
+        'Locked, mid-operation, unmerged, and detached worktrees stay, as do branches that' \
         'are only an ancestor of the default branch (a fresh branch looks like a fast-forward merge).' \
         '' \
         '  --cwd DIR       Scan DIR instead of the current directory.' \
         '  --auto-cleanup  Remove verified merged worktrees and branches without prompting.' \
-        '  --dry-run       Fetch and report planned changes without removing, rebasing, or pushing.' \
+        '  --stash-dirty     Enable local-only updates for eligible dirty checkouts (default).' \
+        '  --no-stash-dirty  Skip dirty checkouts without stashing or rebasing.' \
+        '  --dry-run         Fetch and report planned changes without removing, rebasing, or pushing.' \
         '' \
         'Without a terminal, report candidates but do not delete unless --auto-cleanup is set.'
 }
 
 scan_dir=.
 auto_cleanup=false
+stash_dirty=true
 dry_run=false
 while (( $# )); do
     case "$1" in
@@ -37,6 +41,8 @@ while (( $# )); do
             shift
             ;;
         --auto-cleanup) auto_cleanup=true ;;
+        --stash-dirty) stash_dirty=true ;;
+        --no-stash-dirty) stash_dirty=false ;;
         --dry-run) dry_run=true ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
@@ -104,8 +110,14 @@ worktree_dirty() (
     [[ -n $(git status --porcelain --untracked-files=normal --ignore-submodules=none) ]]
 )
 
+worktree_recovery_locked() {
+    local git_dir
+    git_dir=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 2
+    [[ -e "$git_dir/gsl-rebase-stash-dirty.lock" ]]
+}
+
 tidy_worktrees() {
-    local remote default base github_repo snapshot fetch_url push_url status
+    local remote default base github_repo snapshot fetch_url push_url status recovery_status
     local path branch tip flags evidence failed=0 prunable=false first_parent
     remote_base
     status=$?
@@ -129,6 +141,16 @@ tidy_worktrees() {
         if [[ ! -d "$path" ]]; then
             printf 'Skip worktree %s: missing directory.\n' "$path"
             continue
+        fi
+        if worktree_recovery_locked "$path"; then
+            printf 'Skip worktree %s: dirty-update recovery lock exists.\n' "$path"
+            continue
+        else
+            recovery_status=$?
+            if (( recovery_status != 1 )); then
+                printf 'Skip worktree %s: could not inspect dirty-update recovery lock.\n' "$path"
+                continue
+            fi
         fi
         if worktree_dirty "$path"; then
             printf 'Skip worktree %s: uncommitted changes or a Git operation in progress.\n' "$path"
@@ -176,6 +198,11 @@ done < <(find . -name .git -type d -prune -print0)
 
 rebase_args=(--cwd "$scan_dir")
 "$auto_cleanup" && rebase_args+=(--auto-cleanup)
+if "$stash_dirty"; then
+    rebase_args+=(--stash-dirty)
+else
+    rebase_args+=(--no-stash-dirty)
+fi
 "$dry_run" && rebase_args+=(--dry-run)
 "$gsl_root/bin/gsl-rebase" "${rebase_args[@]}" || failed=1
 exit "$failed"
