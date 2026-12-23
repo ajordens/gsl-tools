@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
 const { dirname, join } = require('node:path');
 const { parseArgs } = require('node:util');
+const { enableRuleset } = require('../lib/gsl-ruleset');
 
 const source = join(__dirname, '..');
 const config = 'commitlint.config.mjs';
@@ -112,29 +113,7 @@ function stamp(path, contents, exists) {
   }
 }
 
-function main() {
-  const { values: options } = parseArgs({ options: {
-    cwd: { type: 'string', default: '.' },
-    branch: { type: 'string' },
-    'config-only': { type: 'boolean' },
-    'dry-run': { type: 'boolean' },
-    'install-hook': { type: 'boolean' },
-    replace: { type: 'boolean' },
-    help: { type: 'boolean', short: 'h' },
-  } });
-  if (options.help) {
-    console.log(`Usage: gsl-sync-commit-policy [--cwd DIR] [--branch BRANCH] [--config-only] [--dry-run] [--replace] [--install-hook]
-
-Stamp the Commitlint config and GitHub Actions workflow from gsl-tools. No GitHub settings are changed.
-  --branch BRANCH  Use BRANCH instead of the default branch recorded in origin/HEAD.
-  --config-only    Leave the target workflow untouched.
-  --dry-run        Report changes without writing files or installing a hook.
-  --replace        Allow replacement of differing, clean tracked files.
-  --install-hook   Run gsl-install-commit-msg-hook after stamping files.`);
-    return;
-  }
-
-  const repo = git(options.cwd, 'rev-parse', '--show-toplevel');
+function syncPolicy(repo, options) {
   const manifest = join(repo, 'package.json');
   const pkg = lstatSync(manifest, { throwIfNoEntry: false }) && JSON.parse(readFileSync(manifest, 'utf8'));
   checkForOtherConfigs(repo, pkg);
@@ -164,9 +143,91 @@ Stamp the Commitlint config and GitHub Actions workflow from gsl-tools. No GitHu
       console.log(`${exists ? 'Updated' : 'Created'} ${file}`);
     }
   }
-  if (options['install-hook']) {
+}
+
+function chooseSteps(repo) {
+  if (!process.stdin.isTTY || !process.stderr.isTTY) {
+    throw new Error('Use --enable-policy-sync, --enable-hook-installation, or --enable-ruleset without a terminal.');
+  }
+  const choices = [
+    'Sync Commitlint config and GitHub Actions workflow:policy',
+    'Install local commit-msg hook:hook',
+    'Require commit-messages on GitHub:ruleset',
+  ];
+  const result = spawnSync('gum', ['choose', '--no-limit', '--selected=', '--label-delimiter', ':',
+    '--output-delimiter', '\n', '--header', `Select setup steps for ${repo}`, ...choices], {
+    encoding: 'utf8', stdio: ['inherit', 'pipe', 'inherit'],
+  });
+  if (result.error?.code === 'ENOENT') {
+    throw new Error('Install gum for the interactive menu or pass an explicit action flag.');
+  }
+  if (result.error) throw result.error;
+  const output = result.stdout.trim();
+  const noSelection = result.status === 1 && !output;
+  if (noSelection || result.status === 130 || result.signal === 'SIGINT') return [];
+  if (result.status !== 0) throw new Error('Could not read setup selections from gum.');
+  const selected = new Set(output.split(/\r?\n/u));
+  return ['policy', 'hook', 'ruleset'].filter((step) => selected.has(step));
+}
+
+function selectedSteps(repo, options) {
+  const requested = new Set();
+  if (options['enable-policy-sync']) requested.add('policy');
+  if (options['enable-hook-installation']) requested.add('hook');
+  if (options['enable-ruleset']) requested.add('ruleset');
+  const steps = requested.size
+    ? ['policy', 'hook', 'ruleset'].filter((step) => requested.has(step))
+    : chooseSteps(repo);
+  const policyOptions = options.branch !== undefined || options['config-only'] || options.replace;
+  if (policyOptions && steps.length && !steps.includes('policy')) {
+    throw new Error('--branch, --config-only, and --replace require policy synchronization to be selected.');
+  }
+  return steps;
+}
+
+function main() {
+  const { values: options } = parseArgs({ options: {
+    cwd: { type: 'string', default: '.' },
+    branch: { type: 'string' },
+    'config-only': { type: 'boolean' },
+    'dry-run': { type: 'boolean' },
+    'enable-policy-sync': { type: 'boolean' },
+    'enable-hook-installation': { type: 'boolean' },
+    'enable-ruleset': { type: 'boolean' },
+    replace: { type: 'boolean' },
+    help: { type: 'boolean', short: 'h' },
+  } });
+  if (options.help) {
+    console.log(`Usage: gsl-sync [--cwd DIR] [--dry-run] [setup options]
+
+Without an action flag, select steps interactively with gum.
+  --enable-policy-sync        Copy the Commitlint config and GitHub Actions workflow.
+  --enable-hook-installation  Run the local commit-msg hook installer.
+  --enable-ruleset            Activate the commit-message ruleset on GitHub.com origin.
+  --branch BRANCH      Use BRANCH in the workflow instead of the default in origin/HEAD.
+  --config-only        Sync the config without touching the workflow.
+  --replace            Allow replacement of differing, clean tracked files.
+  --dry-run            Preview selected steps without changing files, hooks, or GitHub settings.
+
+Action flags can be combined. With no action flag, select steps interactively with gum.
+Policy options require policy synchronization to be selected.`);
+    return;
+  }
+
+  const repo = git(options.cwd, 'rev-parse', '--show-toplevel');
+  const steps = selectedSteps(repo, options);
+  if (!steps.length) console.log('No changes selected.');
+  if (steps.includes('policy')) syncPolicy(repo, options);
+  if (steps.includes('hook')) {
     if (options['dry-run']) console.log('Would run gsl-install-commit-msg-hook.');
     else execFileSync(join(source, 'bin/gsl-install-commit-msg-hook'), ['--cwd', repo], { stdio: 'inherit' });
+  }
+  if (steps.includes('ruleset')) {
+    const origins = [
+      ...git(repo, 'remote', 'get-url', '--all', 'origin').split('\n'),
+      ...git(repo, 'remote', 'get-url', '--push', '--all', 'origin').split('\n'),
+    ];
+    enableRuleset(origins, { dryRun: options['dry-run'] });
   }
 }
 
