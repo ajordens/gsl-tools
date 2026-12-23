@@ -7,14 +7,15 @@ usage() {
         'Usage: gsl-rebase [--cwd DIR] [--auto-cleanup] [--dry-run]' \
         '' \
         'Scan Git checkouts at and below the selected directory.' \
-        'Fetch and prune remote-tracking refs, then rebase each clean checkout onto its upstream.' \
+        'Fetch remote-tracking refs, then rebase eligible clean feature checkouts onto remote main.' \
+        'Push each rebased or locally-ahead feature branch with an explicit force-with-lease.' \
         'Check local and remote branches against the default branch on origin' \
         '(or the sole remote if there is no origin). Skip checked-out branches.' \
         'Recognize Git ancestry and, with authenticated gh, GitHub.com merged PRs.' \
         '' \
         '  --cwd DIR       Scan DIR instead of the current directory.' \
         '  --auto-cleanup  Delete verified merged branches locally and remotely without prompting.' \
-        '  --dry-run       Fetch and report planned changes without rebasing or deleting branches.' \
+        '  --dry-run       Fetch and report planned changes without rebasing, pushing, or deleting branches.' \
         '' \
         'Without a terminal, report cleanup candidates but do not delete unless --auto-cleanup is set.'
 }
@@ -70,26 +71,240 @@ else
     interactive=false
 fi
 
-sync_current_branch() {
-    local branch upstream
-    if ! branch=$(git symbolic-ref --quiet --short HEAD); then
-        printf 'Skip rebase: detached HEAD.\n'
-    elif ! upstream=$(git rev-parse --verify '@{upstream}^{commit}' 2>/dev/null); then
-        printf 'Skip rebase: %s has no available upstream.\n' "$branch"
-    elif git merge-base --is-ancestor "$upstream" HEAD; then
-        printf '%s already contains its upstream.\n' "$branch"
-    elif "$dry_run"; then
-        printf 'Would rebase %s onto its upstream.\n' "$branch"
-    else
-        printf 'Rebasing %s onto its upstream.\n' "$branch"
-        if ! git rebase --no-autostash --no-update-refs --rebase-merges --fork-point '@{upstream}'; then
-            if operation_in_progress && git rebase --abort; then
-                printf 'Rebase failed and was aborted.\n' >&2
-            else
-                printf 'Rebase failed. Check git status before retrying.\n' >&2
+worktree_locked() {
+    local current line path='' locked=false
+    current=$(git rev-parse --show-toplevel) || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ -z "$line" ]]; then
+            if [[ "$path" == "$current" && "$locked" == true ]]; then
+                return 0
             fi
+            path='' locked=false
+            continue
+        fi
+        case "$line" in
+            'worktree '*) path=${line#worktree } ;;
+            locked*) locked=true ;;
+        esac
+    done < <(git worktree list --porcelain; printf '\n')
+    return 1
+}
+
+protected_branch() {
+    local branch=$1 default=$2 patterns pattern
+    [[ -n "$default" && "$branch" == "$default" ]] && return 0
+    case "$branch" in
+        main|master|develop|development|production|staging) return 0 ;;
+    esac
+    patterns=$(git config --get-all gsl.protectedBranch 2>/dev/null) || patterns=''
+    while IFS= read -r pattern; do
+        [[ -n "$pattern" && "$branch" == $pattern ]] && return 0
+    done <<< "$patterns"
+    return 1
+}
+
+sync_current_branch() {
+    local branch local_ref pre_tip remote_values merge_values remote merge upstream_ref expected_upstream
+    local branch_push remote_push fetch_urls push_urls main_ref remote_ref base_ref base_tip
+    local snapshot value ref default main_tip remote_tip stable attempt needs_rebase
+    local status current_ref current_tip rebased_tip rebase_output unresolved rebase_ok
+
+    if ! branch=$(git symbolic-ref --quiet --short HEAD); then
+        printf 'Skip rebase and push: detached HEAD.\n'
+        return 0
+    fi
+    local_ref=refs/heads/$branch
+    if protected_branch "$branch" ''; then
+        printf 'Skip rebase and push: %s is a protected branch.\n' "$branch"
+        return 0
+    fi
+    if ! remote_values=$(git config --get-all "branch.$branch.remote") ||
+        [[ -z "$remote_values" || "$remote_values" == *$'\n'* ]]; then
+        printf 'Skip rebase and push: %s has no unambiguous upstream remote.\n' "$branch"
+        return 0
+    fi
+    remote=$remote_values
+    if [[ "$remote" == . ]] || ! git remote | grep -Fxq -- "$remote"; then
+        printf 'Skip rebase and push: %s has no available upstream remote.\n' "$branch"
+        return 0
+    fi
+    if ! merge_values=$(git config --get-all "branch.$branch.merge") ||
+        [[ -z "$merge_values" || "$merge_values" == *$'\n'* || "$merge_values" != refs/heads/* ]]; then
+        printf 'Skip rebase and push: %s has no unambiguous upstream branch.\n' "$branch"
+        return 0
+    fi
+    merge=$merge_values
+    if [[ "$merge" != "refs/heads/$branch" ]]; then
+        printf 'Skip rebase and push: %s tracks a different remote branch (%s).\n' "$branch" "$merge"
+        return 0
+    fi
+    expected_upstream=refs/remotes/$remote/$branch
+    if ! upstream_ref=$(git rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null) ||
+        [[ "$upstream_ref" != "$expected_upstream" ]]; then
+        printf 'Skip rebase and push: %s has an ambiguous or unavailable upstream.\n' "$branch"
+        return 0
+    fi
+    if branch_push=$(git config --get-all "branch.$branch.pushRemote" 2>/dev/null); then
+        if [[ "$branch_push" != "$remote" || "$branch_push" == *$'\n'* ]]; then
+            printf 'Skip rebase and push: %s has a different or ambiguous push remote.\n' "$branch"
+            return 0
+        fi
+    fi
+    if remote_push=$(git config --get-all remote.pushDefault 2>/dev/null); then
+        if [[ "$remote_push" != "$remote" || "$remote_push" == *$'\n'* ]]; then
+            printf 'Skip rebase and push: the default push remote is ambiguous or differs from %s.\n' "$remote"
+            return 0
+        fi
+    fi
+    fetch_urls=$(git remote get-url --all -- "$remote") || return 1
+    push_urls=$(git remote get-url --push --all -- "$remote") || return 1
+    if [[ -z "$fetch_urls" || "$fetch_urls" == *$'\n'* || -z "$push_urls" || "$push_urls" == *$'\n'* ]]; then
+        printf 'Skip rebase and push: %s has ambiguous fetch or push URLs.\n' "$remote"
+        return 0
+    fi
+
+    main_ref=refs/heads/main
+    remote_ref=refs/heads/$branch
+    base_ref=refs/remotes/$remote/main
+    stable=false
+    for attempt in 1 2; do
+        if ! git fetch --no-tags --no-recurse-submodules -- "$remote" "+$main_ref:$base_ref"; then
+            printf 'Skip rebase and push: could not fetch %s from %s.\n' "$main_ref" "$remote" >&2
             return 1
         fi
+        base_tip=$(git rev-parse --verify "$base_ref^{commit}" 2>/dev/null) || {
+            printf 'Skip rebase and push: %s has no fetched main branch.\n' "$remote" >&2
+            return 0
+        }
+        snapshot=$(git ls-remote --symref -- "$remote" HEAD "$main_ref" "$remote_ref") || {
+            printf 'Skip rebase and push: could not inspect %s.\n' "$remote" >&2
+            return 1
+        }
+        default='' main_tip='' remote_tip=''
+        while IFS=$'\t' read -r value ref; do
+            case "$ref" in
+                HEAD)
+                    [[ "$value" == 'ref: refs/heads/'* ]] && default=${value#ref: refs/heads/}
+                    ;;
+                "$main_ref") main_tip=$value ;;
+                "$remote_ref") remote_tip=$value ;;
+            esac
+        done <<< "$snapshot"
+        if [[ -n "$default" && -n "$main_tip" && -n "$remote_tip" && "$main_tip" == "$base_tip" ]]; then
+            stable=true
+            break
+        fi
+    done
+    if ! "$stable"; then
+        if [[ -z "$default" ]]; then
+            printf 'Skip rebase and push: %s has no unambiguous default branch.\n' "$remote"
+        elif [[ -z "$main_tip" ]]; then
+            printf 'Skip rebase and push: %s has no main branch.\n' "$remote"
+        elif [[ -z "$remote_tip" ]]; then
+            printf 'Skip rebase and push: %s has no remote feature branch.\n' "$remote_ref"
+        else
+            printf 'Skip rebase and push: %s or its main branch moved during inspection.\n' "$branch"
+        fi
+        return 0
+    fi
+    if protected_branch "$branch" "$default"; then
+        printf 'Skip rebase and push: %s is the protected default branch.\n' "$branch"
+        return 0
+    fi
+    if ! git cat-file -e "$remote_tip^{commit}" 2>/dev/null ||
+        ! pre_tip=$(git rev-parse --verify "$local_ref^{commit}" 2>/dev/null) ||
+        ! git merge-base --is-ancestor "$remote_tip" "$pre_tip"; then
+        printf 'Skip rebase and push: remote %s contains commits not present in local %s.\n' "$remote_ref" "$branch"
+        return 0
+    fi
+    if git merge-base --is-ancestor "$base_tip" "$pre_tip"; then
+        needs_rebase=false
+    else
+        needs_rebase=true
+    fi
+
+    if "$dry_run"; then
+        if ! "$needs_rebase" && [[ "$pre_tip" == "$remote_tip" ]]; then
+            printf '%s already contains upstream main and matches %s.\n' "$branch" "$remote_ref"
+        elif "$needs_rebase"; then
+            printf 'Would rebase %s onto %s/main and push %s with a force-with-lease.\n' "$branch" "$remote" "$remote_ref"
+        else
+            printf 'Would push %s to %s with a force-with-lease.\n' "$branch" "$remote"
+        fi
+        return 0
+    fi
+
+    status=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || return 1
+    current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
+    current_tip=$(git rev-parse --verify HEAD 2>/dev/null) || current_tip=''
+    if git_operation_active || [[ -n "$status" || "$current_ref" != "$local_ref" || "$current_tip" != "$pre_tip" ]]; then
+        printf 'Skip rebase and push: %s changed or became active during inspection.\n' "$branch"
+        return 0
+    fi
+
+    if "$needs_rebase"; then
+        printf 'Rebasing %s onto %s/main.\n' "$branch" "$remote"
+        rebase_ok=false
+        if rebase_output=$(LC_ALL=C GIT_EDITOR=true git -c rerere.enabled=true -c rerere.autoupdate=true rebase \
+            --no-autostash --no-update-refs --rebase-merges "$base_ref" 2>&1); then
+            [[ -z "$rebase_output" ]] || printf '%s\n' "$rebase_output"
+            rebase_ok=true
+        else
+            while :; do
+                printf '%s\n' "$rebase_output" >&2
+                unresolved=$(git ls-files -u) || unresolved=index-check-failed
+                if operation_in_progress && [[ -z "$unresolved" && "$rebase_output" == *'using previous resolution.'* ]]; then
+                    if rebase_output=$(LC_ALL=C GIT_EDITOR=true git -c rerere.enabled=true -c rerere.autoupdate=true \
+                        rebase --continue 2>&1); then
+                        [[ -z "$rebase_output" ]] || printf '%s\n' "$rebase_output"
+                        rebase_ok=true
+                        break
+                    fi
+                    continue
+                fi
+                if operation_in_progress; then
+                    if git rebase --abort; then
+                        current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
+                        current_tip=$(git rev-parse --verify HEAD 2>/dev/null) || current_tip=''
+                        status=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || status=abort-status-error
+                        if [[ "$current_ref" == "$local_ref" && "$current_tip" == "$pre_tip" && -z "$status" ]]; then
+                            printf 'Rebase failed and was aborted; checkout is unchanged.\n' >&2
+                        else
+                            printf 'Rebase failed and was aborted, but checkout state could not be verified.\n' >&2
+                        fi
+                    else
+                        printf 'Rebase failed and could not be aborted. Check git status before retrying.\n' >&2
+                    fi
+                else
+                    printf 'Rebase failed without an active rebase to abort. Check git status before retrying.\n' >&2
+                fi
+                return 1
+            done
+        fi
+        "$rebase_ok" || return 1
+    fi
+
+    current_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=''
+    rebased_tip=$(git rev-parse --verify HEAD 2>/dev/null) || rebased_tip=''
+    status=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || status=post-rebase-status-error
+    if [[ "$current_ref" != "$local_ref" || -z "$rebased_tip" || -n "$status" ]] || git_operation_active; then
+        printf 'Skip push: %s changed or became active after rebasing.\n' "$branch" >&2
+        return 1
+    fi
+    if ! git merge-base --is-ancestor "$base_tip" "$rebased_tip"; then
+        printf 'Skip push: rebased %s does not contain the observed upstream main.\n' "$branch" >&2
+        return 1
+    fi
+    if [[ "$rebased_tip" == "$remote_tip" ]]; then
+        printf '%s already contains upstream main and matches %s.\n' "$branch" "$remote_ref"
+        return 0
+    fi
+
+    printf 'Pushing %s to %s with a force-with-lease.\n' "$branch" "$remote"
+    if ! git push --no-follow-tags --recurse-submodules=no \
+        --force-with-lease="$remote_ref:$remote_tip" -- "$remote" "$rebased_tip:$remote_ref"; then
+        printf 'Push rejected or failed; %s was not overwritten.\n' "$remote_ref" >&2
+        return 1
     fi
 }
 
@@ -149,8 +364,12 @@ sync_repo() (
        $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]] || return 0
     printf '\n== %s ==\n' "$repo"
 
-    if operation_in_progress; then
-        printf 'Skip checkout: Git operation in progress.\n'
+    if worktree_locked; then
+        printf 'Skip checkout: worktree is locked.\n'
+        return 0
+    fi
+    if git_operation_active; then
+        printf 'Skip checkout: Git operation or lock in progress.\n'
         return 0
     fi
     status=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || return 1

@@ -2,14 +2,14 @@
 
 Small command-line tools for Graystone Labs. `make install` links every executable in `bin/` into `~/.local/bin`.
 
-- `gsl-rebase [--cwd DIR] [--auto-cleanup] [--dry-run]` fetches and prunes every Git checkout at and below a directory, rebases each clean checkout onto its upstream, and deletes verified merged local and remote branches.
+- `gsl-rebase [--cwd DIR] [--auto-cleanup] [--dry-run]` fetches checkouts at and below a directory, rebases eligible clean feature branches onto their tracked remote's latest `main`, and pushes the exact tracked branch with an explicit force-with-lease. It skips dirty or active checkouts, branches without an unambiguous same-named upstream, protected/default branches, and branches whose remote tip is not already in local history. A conflict is resolved only by a matching recorded `rerere` resolution; otherwise the rebase is aborted. Set repeatable `gsl.protectedBranch` Git config values to shell-style branch patterns for additional protected branches.
 - `gsl-tidy [--cwd DIR] [--auto-cleanup] [--dry-run]` does the housekeeping around that: it removes linked worktrees that are clean and whose branch is merged into the default branch, prunes worktree registrations whose directory is gone, and then runs `gsl-rebase`. Worktrees that are dirty, locked, detached, or unmerged stay. So does a branch that is only an ancestor of the default branch, because Git cannot tell a fresh branch from a fast-forward merge; only a real merge commit or a merged pull request counts as proof. Merged means Git ancestry or, with an authenticated `gh`, a merged GitHub.com pull request for the exact branch tip, so squash merges are recognized.
 
 - `gsl-install-commit-msg-hook [--cwd DIR] [--dry-run]` installs a per-repository `commit-msg` hook that runs the repository-local Commitlint config. Run it only when policy files and dependencies are present in every linked worktree; it refuses incomplete worktrees, custom hook paths, and unmanaged hooks.
 
 - `gsl-sync [--cwd DIR] [--dry-run] [--enable-policy-sync] [--enable-hook-installation] [--enable-ruleset]` selects policy synchronization, local hook installation, and GitHub ruleset activation independently. Combine action flags to run only those selected actions in policy, hook, ruleset order; with no action flags, `gsl-sync` opens the interactive menu.
 
-The cleanup tools ask before deleting when a terminal is available, report only when there is none, and delete without asking only with `--auto-cleanup`. `--dry-run` changes nothing.
+The cleanup tools ask before deleting when a terminal is available, report only when there is none, and delete without asking only with `--auto-cleanup`. Eligible rebases and leased pushes run without approval. `--dry-run` fetches and reports but does not rebase, push, or delete.
 
 ## Commit policy setup
 
