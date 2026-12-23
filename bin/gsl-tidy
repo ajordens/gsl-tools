@@ -10,14 +10,15 @@ usage() {
         'For each primary checkout, fetch and prune remote-tracking refs, then remove linked worktrees' \
         'that are clean and whose branch is merged into the default branch on origin (or the sole' \
         'remote), and prune registrations whose directory is gone. Finish by running gsl-rebase, which' \
-        'rebases each clean checkout and deletes verified merged local and remote branches.' \
+        'rebases eligible feature checkouts onto remote main, pushes with an explicit force-with-lease,' \
+        'and deletes verified merged local and remote branches.' \
         'Merged means Git ancestry or, with authenticated gh, a merged GitHub.com PR for the exact tip.' \
         'Worktrees that are dirty, locked, mid-operation, unmerged, or detached stay, and so do branches that' \
         'are only an ancestor of the default branch (a fresh branch looks like a fast-forward merge).' \
         '' \
         '  --cwd DIR       Scan DIR instead of the current directory.' \
         '  --auto-cleanup  Remove verified merged worktrees and branches without prompting.' \
-        '  --dry-run       Fetch and report planned changes without removing or rebasing anything.' \
+        '  --dry-run       Fetch and report planned changes without removing, rebasing, or pushing.' \
         '' \
         'Without a terminal, report candidates but do not delete unless --auto-cleanup is set.'
 }

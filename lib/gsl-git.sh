@@ -29,6 +29,16 @@ operation_in_progress() {
     return 1
 }
 
+git_operation_active() {
+    local marker path
+    operation_in_progress && return 0
+    for marker in index.lock HEAD.lock packed-refs.lock shallow.lock config.lock; do
+        path=$(git rev-parse --git-path "$marker") || return 0
+        [[ ! -e "$path" ]] || return 0
+    done
+    return 1
+}
+
 # Resolve the remote, its default branch and tip, and the GitHub repository for the repository in
 # the current directory. Returns 0 on success, 2 when cleanup should be skipped (a message is
 # printed), and 1 on error.
