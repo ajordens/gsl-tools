@@ -81,40 +81,78 @@ else
     interactive=false
 fi
 
-# Print "path<US>branch<US>tip<US>flags" for each linked worktree, where <US> is the ASCII unit
-# separator (a non-whitespace delimiter, so an empty branch survives `read`). The branch is empty
-# when HEAD is detached. The flags are "locked" and "prunable" separated by commas.
+# Write path, branch, tip, and flags as NUL-delimited fields. Git paths may contain every byte
+# except NUL, so never serialize worktree records with line or delimiter-separated shell text.
 linked_worktrees() {
-    local listing line path='' branch='' tip='' flags='' first=true
-    listing=$(git worktree list --porcelain) || return 1
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ -z "$line" ]]; then
-            if [[ -n "$path" ]]; then
-                "$first" || printf '%s\037%s\037%s\037%s\n' "$path" "$branch" "$tip" "$flags"
-                first=false
+    local listing record path='' branch='' tip='' flags='' have_record=false branch_seen=false skip=false
+    listing=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-worktrees.XXXXXX") || return 1
+    if ! git worktree list --porcelain -z > "$listing"; then
+        rm -f -- "$listing"
+        return 1
+    fi
+    while IFS= read -r -d '' record; do
+        if [[ -z "$record" ]]; then
+            if [[ "$have_record" == true && "$skip" != true ]]; then
+                if [[ -z "$path" || -z "$tip" || "$branch_seen" != true ]]; then
+                    rm -f -- "$listing"
+                    return 1
+                fi
+                printf '%s\0%s\0%s\0%s\0' "$path" "$branch" "$tip" "$flags" || {
+                    rm -f -- "$listing"
+                    return 1
+                }
             fi
             path='' branch='' tip='' flags=''
+            have_record=false branch_seen=false skip=false
             continue
         fi
-        case "$line" in
-            'worktree '*) path=${line#worktree } ;;
-            'HEAD '*) tip=${line#HEAD } ;;
-            'branch refs/heads/'*) branch=${line#branch refs/heads/} ;;
-            locked*) flags+=${flags:+,}locked ;;
-            prunable*) flags+=${flags:+,}prunable ;;
+        case "$record" in
+            'worktree '*)
+                [[ "$have_record" != true ]] || { rm -f -- "$listing"; return 1; }
+                path=${record#worktree }
+                have_record=true
+                ;;
+            'HEAD '*) tip=${record#HEAD } ;;
+            'branch refs/heads/'*)
+                branch=${record#branch refs/heads/}
+                [[ -n "$branch" ]] || { rm -f -- "$listing"; return 1; }
+                branch_seen=true
+                ;;
+            detached) branch='' branch_seen=true ;;
+            locked|'locked '*) flags+=${flags:+,}locked ;;
+            prunable|'prunable '*) flags+=${flags:+,}prunable ;;
+            bare) skip=true ;;
+            *) rm -f -- "$listing"; return 1 ;;
         esac
-    done <<< "$listing"$'\n'
+    done < "$listing"
+    rm -f -- "$listing"
+    [[ "$have_record" != true ]]
 }
 
 # Succeed only while the registration at $1 still has branch $2, tip $3 and exactly flags $4.
 registration_unchanged() {
-    local listing path branch tip flags
-    listing=$(linked_worktrees) || return 1
-    while IFS=$'\037' read -r path branch tip flags; do
-        [[ "$path" == "$1" ]] || continue
-        [[ "$branch" == "$2" && "$tip" == "$3" && "$flags" == "$4" ]]
-        return
-    done <<< "$listing"
+    local listing path branch tip flags status
+    listing=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-registration.XXXXXX") || return 1
+    if ! linked_worktrees > "$listing"; then
+        rm -f -- "$listing"
+        return 1
+    fi
+    while IFS= read -r -d '' path; do
+        if ! IFS= read -r -d '' branch || ! IFS= read -r -d '' tip || ! IFS= read -r -d '' flags; then
+            rm -f -- "$listing"
+            return 1
+        fi
+        if [[ "$path" == "$1" ]]; then
+            if [[ "$branch" == "$2" && "$tip" == "$3" && "$flags" == "$4" ]]; then
+                status=0
+            else
+                status=1
+            fi
+            rm -f -- "$listing"
+            return "$status"
+        fi
+    done < "$listing"
+    rm -f -- "$listing"
     return 1
 }
 
@@ -291,7 +329,7 @@ keep_branch() {
 
 tidy_worktrees() {
     local remote default base github_repo snapshot fetch_url push_url status common
-    local listing path branch tip flags admin failed=0 stale='' unrecorded=false
+    local listing stale_listing path branch tip flags admin failed=0 unrecorded=false
     remote_base
     status=$?
     if (( status == 2 )); then
@@ -301,10 +339,22 @@ tidy_worktrees() {
     fi
     common=$(common_git_dir) || return 1
     # Without this listing, the branches behind kept worktrees are unknown.
-    listing=$(linked_worktrees) || return 3
+    listing=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-inventory.XXXXXX") || return 3
+    stale_listing=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-stale.XXXXXX") || {
+        rm -f -- "$listing"
+        return 3
+    }
+    if ! linked_worktrees > "$listing"; then
+        rm -f -- "$listing" "$stale_listing"
+        return 3
+    fi
 
-    while IFS=$'\037' read -r path branch tip flags; do
-        [[ -n "$path" ]] || continue
+    while IFS= read -r -d '' path; do
+        if ! IFS= read -r -d '' branch || ! IFS= read -r -d '' tip || ! IFS= read -r -d '' flags; then
+            failed=1
+            unrecorded=true
+            break
+        fi
         if [[ "$flags" == *prunable* ]]; then
             if [[ "$flags" != prunable ]] || ! confirmed_absent "$path"; then
                 printf 'Skip stale registration %s: locked, or its directory is not confirmed absent.\n' "$path"
@@ -315,7 +365,10 @@ tidy_worktrees() {
                 printf ' or a lock, or cannot be inspected.\n'
             else
                 printf 'Stale worktree registration: %s\n' "$path"
-                stale+=$path$'\037'$branch$'\037'$tip$'\n'
+                printf '%s\0%s\0%s\0' "$path" "$branch" "$tip" >> "$stale_listing" || {
+                    failed=1
+                    unrecorded=true
+                }
                 continue
             fi
         else
@@ -326,13 +379,17 @@ tidy_worktrees() {
             esac
         fi
         keep_branch "$branch" || unrecorded=true
-    done <<< "$listing"
+    done < "$listing"
 
     # Remove stale registrations one at a time; git worktree prune would also take registrations
     # that were never inspected.
-    if [[ -n "$stale" ]] && confirm_delete 'stale worktree registrations'; then
-        while IFS=$'\037' read -r path branch tip; do
-            [[ -n "$path" ]] || continue
+    if [[ -s "$stale_listing" ]] && confirm_delete 'stale worktree registrations'; then
+        while IFS= read -r -d '' path; do
+            if ! IFS= read -r -d '' branch || ! IFS= read -r -d '' tip; then
+                failed=1
+                unrecorded=true
+                break
+            fi
             status=1
             if admin=$(stale_admin "$path") && registration_unchanged "$path" "$branch" "$tip" prunable; then
                 remove_registration "$admin" "$path" "$branch" "$tip"
@@ -347,13 +404,19 @@ tidy_worktrees() {
                 *) printf 'Skip stale registration %s: it changed or is no longer safe to remove.\n' "$path" ;;
             esac
             keep_branch "$branch" || unrecorded=true
-        done <<< "$stale"
+        done < "$stale_listing"
     else
         # A declined prune or a dry run leaves these registrations, so their branches stay too.
-        while IFS=$'\037' read -r path branch tip; do
+        while IFS= read -r -d '' path; do
+            if ! IFS= read -r -d '' branch || ! IFS= read -r -d '' tip; then
+                failed=1
+                unrecorded=true
+                break
+            fi
             keep_branch "$branch" || unrecorded=true
-        done <<< "$stale"
+        done < "$stale_listing"
     fi
+    rm -f -- "$listing" "$stale_listing"
     "$unrecorded" && return 3
     return "$failed"
 }
