@@ -16,6 +16,7 @@ usage() {
         'Dirty worktrees are never removed; eligible ones are updated locally by default.' \
         'Locked, mid-operation, unmerged, and detached worktrees stay, as do branches that' \
         'are only an ancestor of the default branch (a fresh branch looks like a fast-forward merge).' \
+        'Every removal is rechecked first. Anything changed or unverifiable is kept with its branch.' \
         '' \
         '  --cwd DIR       Scan DIR instead of the current directory.' \
         '  --auto-cleanup  Remove verified merged worktrees and branches without prompting.' \
@@ -84,7 +85,8 @@ fi
 # separator (a non-whitespace delimiter, so an empty branch survives `read`). The branch is empty
 # when HEAD is detached. The flags are "locked" and "prunable" separated by commas.
 linked_worktrees() {
-    local line path='' branch='' tip='' flags='' first=true
+    local listing line path='' branch='' tip='' flags='' first=true
+    listing=$(git worktree list --porcelain) || return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ -z "$line" ]]; then
             if [[ -n "$path" ]]; then
@@ -101,24 +103,195 @@ linked_worktrees() {
             locked*) flags+=${flags:+,}locked ;;
             prunable*) flags+=${flags:+,}prunable ;;
         esac
-    done < <(git worktree list --porcelain; printf '\n')
+    done <<< "$listing"$'\n'
 }
 
-worktree_dirty() (
-    cd -- "$1" || exit 0
-    operation_in_progress && exit 0
-    [[ -n $(git status --porcelain --untracked-files=normal --ignore-submodules=none) ]]
+# Succeed only while the registration at $1 still has branch $2, tip $3 and exactly flags $4.
+registration_unchanged() {
+    local listing path branch tip flags
+    listing=$(linked_worktrees) || return 1
+    while IFS=$'\037' read -r path branch tip flags; do
+        [[ "$path" == "$1" ]] || continue
+        [[ "$branch" == "$2" && "$tip" == "$3" && "$flags" == "$4" ]]
+        return
+    done <<< "$listing"
+    return 1
+}
+
+# Succeed only when nothing exists at an absolute path and its nearest existing ancestor can be
+# read. An unreadable or dangling parent is not proof of absence.
+confirmed_absent() {
+    local path=$1
+    [[ "$path" == /* ]] || return 1
+    while [[ ! -e "$path" && ! -L "$path" ]]; do
+        path=$(dirname -- "$path") || return 1
+    done
+    [[ "$path" != "$1" && -d "$path" && -r "$path" && -x "$path" ]]
+}
+
+# Print the Git directory, under the caller's common directory, that registers missing checkout $1.
+stale_admin() {
+    local dir base link found='' matches=0
+    for dir in "$common"/worktrees/*; do
+        link=$(cat "$dir/gitdir" 2>/dev/null) || continue
+        # With worktree.useRelativePaths the backlink is relative to its own directory.
+        if [[ "$link" == ../* ]]; then
+            base=$dir
+            while [[ "$link" == ../* ]]; do
+                link=${link#../}
+                base=${base%/*}
+            done
+            link=$base/$link
+        fi
+        [[ "$link" == "$1/.git" ]] || continue
+        found=$dir
+        matches=$((matches + 1))
+    done
+    (( matches == 1 )) && printf '%s\n' "$found"
+}
+
+# Succeed only when the Git directory $1 of a missing checkout on branch $2 at tip $3 holds no
+# lock, recovery state, unfinished operation or staged work. Removing the registration deletes it.
+stale_idle() (
+    [[ -r "$1" && -x "$1" && ! -e "$1/locked" ]] || exit 1
+    [[ ! -e "$1/gsl-rebase-stash-dirty.lock" && ! -L "$1/gsl-rebase-stash-dirty.lock" ]] || exit 1
+    export GIT_DIR=$1
+    ! git_operation_active || exit 1
+    lock=$(git rev-parse --git-path "refs/heads/$2.lock") && [[ ! -e "$lock" ]] || exit 1
+    git diff-index --cached --quiet --ignore-submodules=none "$3" --
 )
 
-worktree_recovery_locked() {
-    local git_dir
-    git_dir=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 2
-    [[ -e "$git_dir/gsl-rebase-stash-dirty.lock" ]]
+# Remove the registration whose Git directory is $1, for missing checkout $2 on branch $3 at tip
+# $4. Only that directory is deleted, never a checkout. It is moved aside first, so that nothing
+# can change it during the last check, and moved back if that check fails. Returns 0 if removed,
+# 1 if kept and 2 on error.
+remove_registration() {
+    local admin=$1 holding=$common/gsl-tidy-pruning aside status=1
+    aside=$holding/${admin##*/}.$$.$RANDOM
+    mkdir -p -- "$holding" && mv -- "$admin" "$aside" || return 2
+    if stale_idle "$aside" "$3" "$4" && confirmed_absent "$2"; then
+        # A failed rm can leave a partial directory, so purge only while an intact copy exists.
+        status=2
+        if cp -pR -- "$aside" "$aside.copy"; then
+            if rm -rf -- "$aside"; then
+                rm -rf -- "$aside.copy"
+                rmdir -- "$holding" 2>/dev/null
+                return 0
+            fi
+            aside=$aside.copy
+        fi
+        printf 'Could not remove the registration of %s; restoring it.\n' "$2" >&2
+    fi
+    if [[ -e "$admin" ]] || ! mv -- "$aside" "$admin"; then
+        printf 'Could not restore the registration of %s; its Git directory is at %s.\n' "$2" "$aside" >&2
+        return 2
+    fi
+    rmdir -- "$holding" 2>/dev/null
+    return "$status"
+}
+
+# Succeed only when the checkout at $1, on branch $2, has no recovery lock, unfinished operation
+# or Git lock. Print the reason to keep it otherwise. These checks are fast, so they run last.
+worktree_unlocked() (
+    path=$1
+    keep() {
+        printf 'Skip worktree %s: %s.\n' "$path" "$1"
+        exit 1
+    }
+    cd -P -- "$path" || keep 'missing directory'
+    git_dir=$(git rev-parse --absolute-git-dir) || keep 'could not inspect dirty-update recovery lock'
+    recovery_lock=$git_dir/gsl-rebase-stash-dirty.lock
+    [[ ! -e "$recovery_lock" && ! -L "$recovery_lock" ]] || keep 'dirty-update recovery lock exists'
+    branch_lock=$(git rev-parse --git-path "refs/heads/$2.lock") || keep 'could not inspect Git locks'
+    if git_operation_active || [[ -e "$branch_lock" ]]; then
+        keep 'Git operation or lock in progress'
+    fi
+)
+
+# Succeed only when the checkout at $1 is provably clean, idle and still on branch $2 at tip $3.
+# Print the reason to keep it otherwise.
+worktree_idle() (
+    path=$1
+    keep() {
+        printf 'Skip worktree %s: %s.\n' "$path" "$1"
+        exit 1
+    }
+    [[ -d "$path" ]] || keep 'missing directory'
+    cd -P -- "$path" && [[ $(pwd -P) == "$path" && -f .git && $(git rev-parse --show-toplevel) == "$path" ]] ||
+        keep 'the directory is not the registered checkout'
+    # Git can warn about unreadable paths and still succeed, so any output is inconclusive.
+    changes=$(git --no-optional-locks status --porcelain --untracked-files=normal --ignore-submodules=none 2>&1) ||
+        keep 'could not check for uncommitted changes'
+    [[ -z "$changes" ]] || keep 'uncommitted changes or an incomplete status check'
+    # git status does not report edits to entries with these index flags.
+    flagged=$(git ls-files -v | LC_ALL=C sed -n '/^[a-zS] /p') || keep 'could not inspect the index'
+    [[ -z "$flagged" ]] || keep 'assume-unchanged or skip-worktree entries can hide edits'
+    [[ $(git symbolic-ref --quiet HEAD) == "refs/heads/$2" && $(git rev-parse --verify HEAD) == "$3" ]] ||
+        keep 'branch or tip changed'
+    worktree_unlocked "$path" "$2"
+)
+
+# Set the caller's evidence variable when merging is proven for worktree $1 on branch $2 at tip $3.
+# Uses the caller's base, default and github_repo from remote_base.
+worktree_evidence() {
+    local commits
+    evidence=$(merge_evidence "$base" "$default" "$github_repo" "$2" "$3") || return 1
+    [[ "$evidence" == 'Git ancestry' ]] || return 0
+    # A branch whose tip is on the default branch's first-parent history is either a fresh
+    # branch or a fast-forward merge, and Git cannot tell them apart. Only a real merge commit
+    # or a merged pull request proves the work was merged.
+    commits=$(git rev-list --first-parent "$base") || return 1
+    [[ $'\n'"$commits"$'\n' == *$'\n'"$3"$'\n'* ]] || return 0
+    printf 'Skip worktree %s: %s has no commits of its own on the default branch.\n' "$1" "$2"
+    return 1
+}
+
+# Repeat every check at the point of removal, because lookups and prompts take time. The
+# registration and locks are read last, so they are the freshest facts when Git removes the
+# directory.
+worktree_still_removable() {
+    local remote default base github_repo snapshot fetch_url push_url evidence
+    if ! remote_base || ! worktree_evidence "$@" || ! remote_unchanged; then
+        printf 'Skip worktree %s: could not reconfirm merge evidence.\n' "$1"
+        return 1
+    fi
+    worktree_idle "$@" || return 1
+    if ! registration_unchanged "$1" "$2" "$3" ''; then
+        printf 'Skip worktree %s: its registration changed or could not be read.\n' "$1"
+        return 1
+    fi
+    worktree_unlocked "$1" "$2"
+}
+
+# Remove one registered worktree if it is merged and idle. Returns 0 if removed, 1 if kept and
+# 2 if Git failed to remove it. Uses the caller's base, default and github_repo.
+remove_worktree() {
+    local path=$1 branch=$2 tip=$3 flags=$4 evidence
+    if [[ "$flags" == *locked* ]]; then
+        printf 'Skip worktree %s: locked.\n' "$path"
+        return 1
+    fi
+    if [[ -z "$branch" ]]; then
+        printf 'Skip worktree %s: detached HEAD (tools such as Factory park work there).\n' "$path"
+        return 1
+    fi
+    worktree_idle "$path" "$branch" "$tip" || return 1
+    worktree_evidence "$path" "$branch" "$tip" || return 1
+    printf 'Merged worktree: %s (%s, %s)\n' "$path" "$branch" "$evidence"
+    confirm_delete "worktree $path" || return 1
+    worktree_still_removable "$path" "$branch" "$tip" </dev/null || return 1
+    git worktree remove -- "$path" || return 2
+}
+
+# Tell gsl-rebase to keep this repository's branch $1, so that a worktree kept here does not lose
+# its branch by switching or moving during the run. Uses the caller's common directory.
+keep_branch() {
+    [[ -z "$1" ]] || printf '%s\037%s\n' "$common" "$1" >> "$kept_branches"
 }
 
 tidy_worktrees() {
-    local remote default base github_repo snapshot fetch_url push_url status recovery_status
-    local path branch tip flags evidence failed=0 prunable=false first_parent
+    local remote default base github_repo snapshot fetch_url push_url status common
+    local listing path branch tip flags admin failed=0 stale='' unrecorded=false
     remote_base
     status=$?
     if (( status == 2 )); then
@@ -126,59 +299,62 @@ tidy_worktrees() {
     elif (( status != 0 )); then
         return 1
     fi
-    first_parent=$'\n'$(git rev-list --first-parent "$base")$'\n'
+    common=$(common_git_dir) || return 1
+    # Without this listing, the branches behind kept worktrees are unknown.
+    listing=$(linked_worktrees) || return 3
 
     while IFS=$'\037' read -r path branch tip flags; do
+        [[ -n "$path" ]] || continue
         if [[ "$flags" == *prunable* ]]; then
-            printf 'Stale worktree registration: %s\n' "$path"
-            prunable=true
-            continue
-        fi
-        if [[ "$flags" == *locked* ]]; then
-            printf 'Skip worktree %s: locked.\n' "$path"
-            continue
-        fi
-        if [[ ! -d "$path" ]]; then
-            printf 'Skip worktree %s: missing directory.\n' "$path"
-            continue
-        fi
-        if worktree_recovery_locked "$path"; then
-            printf 'Skip worktree %s: dirty-update recovery lock exists.\n' "$path"
-            continue
-        else
-            recovery_status=$?
-            if (( recovery_status != 1 )); then
-                printf 'Skip worktree %s: could not inspect dirty-update recovery lock.\n' "$path"
+            if [[ "$flags" != prunable ]] || ! confirmed_absent "$path"; then
+                printf 'Skip stale registration %s: locked, or its directory is not confirmed absent.\n' "$path"
+            elif [[ -z "$branch" ]]; then
+                printf 'Skip stale registration %s: its detached HEAD may be the only reference to commits.\n' "$path"
+            elif ! { admin=$(stale_admin "$path") && stale_idle "$admin" "$branch" "$tip"; }; then
+                printf 'Skip stale registration %s: its Git directory has recovery state, staged work, an operation' "$path"
+                printf ' or a lock, or cannot be inspected.\n'
+            else
+                printf 'Stale worktree registration: %s\n' "$path"
+                stale+=$path$'\037'$branch$'\037'$tip$'\n'
                 continue
             fi
+        else
+            remove_worktree "$path" "$branch" "$tip" "$flags"
+            case $? in
+                0) continue ;;
+                2) failed=1 ;;
+            esac
         fi
-        if worktree_dirty "$path"; then
-            printf 'Skip worktree %s: uncommitted changes or a Git operation in progress.\n' "$path"
-            continue
-        fi
-        if [[ -z "$branch" ]]; then
-            printf 'Skip worktree %s: detached HEAD (tools such as Factory park work there).\n' "$path"
-            continue
-        fi
-        evidence=$(merge_evidence "$base" "$default" "$github_repo" "$branch" "$tip") || continue
-        # A branch whose tip is on the default branch's first-parent history is either a fresh
-        # branch or a fast-forward merge, and Git cannot tell them apart. Only a real merge commit
-        # or a merged pull request proves the work was merged.
-        if [[ "$evidence" == 'Git ancestry' && "$first_parent" == *$'\n'"$tip"$'\n'* ]]; then
-            printf 'Skip worktree %s: %s has no commits of its own on the default branch.\n' "$path" "$branch"
-            continue
-        fi
-        printf 'Merged worktree: %s (%s, %s)\n' "$path" "${branch:-detached}" "$evidence"
-        if confirm_delete "worktree $path"; then
-            git worktree remove -- "$path" || failed=1
-        fi
-    done < <(linked_worktrees)
+        keep_branch "$branch" || unrecorded=true
+    done <<< "$listing"
 
-    if "$prunable"; then
-        if confirm_delete 'stale worktree registrations'; then
-            git worktree prune --verbose || failed=1
-        fi
+    # Remove stale registrations one at a time; git worktree prune would also take registrations
+    # that were never inspected.
+    if [[ -n "$stale" ]] && confirm_delete 'stale worktree registrations'; then
+        while IFS=$'\037' read -r path branch tip; do
+            [[ -n "$path" ]] || continue
+            status=1
+            if admin=$(stale_admin "$path") && registration_unchanged "$path" "$branch" "$tip" prunable; then
+                remove_registration "$admin" "$path" "$branch" "$tip"
+                status=$?
+            fi
+            case $status in
+                0)
+                    printf 'Removed stale worktree registration: %s\n' "$path"
+                    continue
+                    ;;
+                2) failed=1 ;;
+                *) printf 'Skip stale registration %s: it changed or is no longer safe to remove.\n' "$path" ;;
+            esac
+            keep_branch "$branch" || unrecorded=true
+        done <<< "$stale"
+    else
+        # A declined prune or a dry run leaves these registrations, so their branches stay too.
+        while IFS=$'\037' read -r path branch tip; do
+            keep_branch "$branch" || unrecorded=true
+        done <<< "$stale"
     fi
+    "$unrecorded" && return 3
     return "$failed"
 }
 
@@ -190,10 +366,25 @@ tidy_repo() (
     tidy_worktrees
 )
 
+kept_branches=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-kept.XXXXXX") || exit 1
+trap 'rm -f -- "$kept_branches"' EXIT
+
+keep_list=$kept_branches
+
 failed=0
 while IFS= read -r -d '' marker; do
     [[ -d "$marker" ]] || continue
-    tidy_repo "${marker%/.git}" </dev/null || failed=1
+    tidy_repo "${marker%/.git}" </dev/null
+    case $? in
+        0) ;;
+        3)
+            failed=1
+            # gsl-rebase keeps every branch when it cannot read the list.
+            keep_list=$kept_branches.unavailable
+            printf 'Could not record every kept branch; no branches will be deleted.\n' >&2
+            ;;
+        *) failed=1 ;;
+    esac
 done < <(find . -name .git -type d -prune -print0)
 
 rebase_args=(--cwd "$scan_dir")
@@ -204,5 +395,5 @@ else
     rebase_args+=(--no-stash-dirty)
 fi
 "$dry_run" && rebase_args+=(--dry-run)
-"$gsl_root/bin/gsl-rebase" "${rebase_args[@]}" || failed=1
+GSL_KEEP_BRANCHES_FILE=$keep_list "$gsl_root/bin/gsl-rebase" "${rebase_args[@]}" || failed=1
 exit "$failed"

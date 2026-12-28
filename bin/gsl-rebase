@@ -767,9 +767,119 @@ sync_current_branch() {
     fi
 }
 
+# Repeat the merge lookup against the remote's current default branch, so that evidence gathered
+# before a prompt or another query cannot authorize a deletion. Sets the caller's proven_url when
+# the remote that supplied the proof has one identical fetch and push URL.
+merge_still_proven() {
+    local branch=$1 tip=$2
+    local remote default base github_repo snapshot fetch_url push_url
+    proven_url=''
+    if remote_base </dev/null >&2 && [[ "$branch" != "$default" ]] &&
+        merge_evidence "$base" "$default" "$github_repo" "$branch" "$tip" >/dev/null && remote_unchanged; then
+        [[ "$fetch_url" != "$push_url" || "$push_url" == *$'\n'* ]] || proven_url=$push_url
+        return 0
+    fi
+    printf 'Skip deletion: could not reconfirm merge evidence for %s.\n' "$branch" >&2
+    return 1
+}
+
+# gsl-tidy lists the branches whose worktrees it kept. An unreadable list keeps every branch.
+branch_kept() {
+    local status
+    [[ -n "${GSL_KEEP_BRANCHES_FILE:-}" ]] || return 1
+    grep -Fxq -- "$1"$'\037'"$2" "$GSL_KEEP_BRANCHES_FILE" 2>/dev/null
+    status=$?
+    (( status != 1 )) || return 1
+    printf 'Keep branch %s: gsl-tidy kept its worktree, or could not record what it kept.\n' "$2"
+}
+
+# Succeed unless no worktree of the repository with common directory $1 has branch ref $2 checked
+# out, being rebased or being bisected. An unreadable worktree list counts as use.
+branch_in_use() {
+    local common=$1 ref=$2 listing dir state status
+    listing=$(git worktree list --porcelain) || return 0
+    [[ $'\n'"$listing"$'\n' != *$'\n'"branch $ref"$'\n'* ]] || return 0
+    for dir in "$common" "$common"/worktrees/*; do
+        [[ -d "$dir" ]] || continue
+        [[ -r "$dir" && -x "$dir" ]] || return 0
+        for state in rebase-merge/head-name rebase-merge/update-refs rebase-apply/head-name BISECT_START; do
+            [[ -e "$dir/$state" ]] || continue
+            grep -Fxq -e "$ref" -e "${ref#refs/heads/}" -- "$dir/$state"
+            status=$?
+            (( status == 1 )) || return 0
+        done
+    done
+    return 1
+}
+
+# Delete local branch $1 only while it is still at tip $2. update-ref compares and deletes under
+# the ref lock. Unlike git branch -D it ignores worktrees, so check for use first. Uses the
+# caller's common directory.
+delete_local_branch() {
+    local branch=$1 tip=$2 ref=refs/heads/$1
+    if branch_in_use "$common" "$ref"; then
+        printf 'Skip deletion: %s is in use by a worktree.\n' "$ref" >&2
+        return 1
+    fi
+    if git symbolic-ref --quiet "$ref" >/dev/null || ! git update-ref --no-deref -d "$ref" "$tip"; then
+        printf 'Skip deletion: %s changed since inspection.\n' "$ref" >&2
+        return 1
+    fi
+    # Once the ref is gone nothing new can check it out, so this catches any use that began since
+    # the first check. The empty old value restores the branch only if nobody recreated it.
+    if branch_in_use "$common" "$ref"; then
+        if git update-ref "$ref" "$tip" ''; then
+            printf 'Skip deletion: %s came into use and was restored.\n' "$ref" >&2
+        else
+            printf 'Could not restore %s, which is in use. Its tip was %s.\n' "$ref" "$tip" >&2
+        fi
+        return 1
+    fi
+    git config --remove-section "branch.$branch" 2>/dev/null
+    printf 'Deleted branch %s (was %s).\n' "$branch" "${tip:0:7}"
+}
+
+# Delete branch $1 at the URL that supplied the merge proof, only while it is still at tip $2 and
+# no worktree uses the local branch. A temporary remote name pins the URL against config changes
+# and leaves tracking refs for the next fetch to prune. A pre-push hook sees the URL Git really
+# uses, after any rewrite, then runs the repository's own hook. Uses the caller's remote, common
+# directory and proven_url.
+delete_remote_branch() {
+    local branch=$1 tip=$2 ref=refs/heads/$1 pinned=gsl-verified-$$-$RANDOM hooks user_hook status=1
+    if [[ -z "$proven_url" ]]; then
+        printf 'Skip deletion: %s no longer has one identical fetch and push URL.\n' "$remote" >&2
+        return 0
+    fi
+    if branch_in_use "$common" "$ref"; then
+        printf 'Skip deletion: %s is in use by a worktree.\n' "$ref" >&2
+        return 0
+    fi
+    user_hook=$(git rev-parse --git-path hooks/pre-push) || return 1
+    hooks=$(mktemp -d "${TMPDIR:-/tmp}/gsl-rebase-hooks.XXXXXX") || return 1
+    # Git hands its -c overrides to hooks, so restore the caller's before running the repository's.
+    if printf '%s\n' '#!/bin/sh' \
+        '[ "$2" = "$GSL_PROVEN_URL" ] || { echo "Refusing to push to unverified URL $2" >&2; exit 1; }' \
+        '[ -x "$GSL_USER_HOOK" ] || exit 0' \
+        'export GIT_CONFIG_PARAMETERS="$GSL_CONFIG_PARAMETERS"' \
+        'exec "$GSL_USER_HOOK" "$GSL_REMOTE" "$2"' > "$hooks/pre-push" &&
+        chmod +x "$hooks/pre-push" && [[ -x "$hooks/pre-push" ]]; then
+        # The lease prevents deletion if someone moved the branch after inspection.
+        GSL_PROVEN_URL=$proven_url GSL_USER_HOOK=$user_hook GSL_REMOTE=$remote \
+            GSL_CONFIG_PARAMETERS=${GIT_CONFIG_PARAMETERS-} git -c "core.hooksPath=$hooks" -c "remote.$pinned.url=$proven_url" \
+            -c "remote.$pinned.pushurl=$proven_url" push --no-follow-tags --recurse-submodules=no \
+            --force-with-lease="$ref:$tip" -- "$pinned" ":$ref"
+        status=$?
+    else
+        # Git silently ignores a hook it cannot execute, such as on a noexec temporary filesystem.
+        printf 'Skip deletion: the push guard in %s cannot execute.\n' "$hooks" >&2
+    fi
+    rm -rf -- "$hooks"
+    return "$status"
+}
+
 clean_branches() {
     local remote default base github_repo snapshot fetch_url push_url status
-    local local_refs tip ref branch evidence current failed=0
+    local local_refs tip ref branch evidence current common proven_url failed=0
     remote_base
     status=$?
     if (( status == 2 )); then
@@ -778,6 +888,7 @@ clean_branches() {
         return 1
     fi
 
+    common=$(common_git_dir) || return 1
     local_refs=$(git for-each-ref --format='%(objectname)%09%(refname)' refs/heads/) || return 1
     while IFS=$'\t' read -r tip ref; do
         [[ "$ref" == refs/heads/* ]] || continue
@@ -785,15 +896,11 @@ clean_branches() {
         [[ "$branch" != "$default" ]] || continue
         current=$(git for-each-ref --format='%(worktreepath)' "$ref") || return 1
         [[ -z "$current" ]] || continue
+        branch_kept "$common" "$branch" && continue
         evidence=$(merge_evidence "$base" "$default" "$github_repo" "$branch" "$tip") || continue
         printf 'Merged local branch: %s (%s)\n' "$branch" "$evidence"
-        if confirm_delete "local branch $branch"; then
-            if [[ $(git rev-parse --verify "$ref" 2>/dev/null) != "$tip" ]]; then
-                printf 'Skip deletion: %s changed since inspection.\n' "$ref" >&2
-                failed=1
-            elif ! git branch -D -- "$branch"; then
-                failed=1
-            fi
+        if confirm_delete "local branch $branch" && merge_still_proven "$branch" "$tip"; then
+            delete_local_branch "$branch" "$tip" || failed=1
         fi
     done <<< "$local_refs"
 
@@ -803,14 +910,13 @@ clean_branches() {
         [[ "$branch" != "$default" ]] || continue
         current=$(git for-each-ref --format='%(worktreepath)' "$ref") || return 1
         [[ -z "$current" ]] || continue
+        branch_kept "$common" "$branch" && continue
         evidence=$(merge_evidence "$base" "$default" "$github_repo" "$branch" "$tip") || continue
         printf 'Merged remote branch: %s/%s (%s)\n' "$remote" "$branch" "$evidence"
         if [[ "$fetch_url" != "$push_url" || "$push_url" == *$'\n'* ]]; then
             printf 'Skip deletion: %s does not have one identical fetch and push URL.\n' "$remote" >&2
-        elif confirm_delete "remote branch $remote/$branch"; then
-            # The lease prevents deletion if someone moved the branch after inspection.
-            git push --no-follow-tags --recurse-submodules=no --force-with-lease="$ref:$tip" \
-                -- "$remote" ":$ref" || failed=1
+        elif confirm_delete "remote branch $remote/$branch" && merge_still_proven "$branch" "$tip"; then
+            delete_remote_branch "$branch" "$tip" || failed=1
         fi
     done <<< "$snapshot"
     return "$failed"
