@@ -39,6 +39,11 @@ git_operation_active() {
     return 1
 }
 
+# Print the physical path of the Git directory shared by a repository's worktrees.
+common_git_dir() (
+    dir=$(git rev-parse --git-common-dir) && cd -P -- "$dir" && pwd -P
+)
+
 # Resolve the remote, its default branch and tip, and the GitHub repository for the repository in
 # the current directory. Returns 0 on success, 2 when cleanup should be skipped (a message is
 # printed), and 1 on error.
@@ -74,6 +79,15 @@ remote_base() {
         [[ "$fetch_url" =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)$ ]]; then
         github_repo=${BASH_REMATCH[2]%.git}
     fi
+}
+
+# Succeed only while a fresh read of the remote matches the caller's remote_base variables. Call it
+# after a pull request lookup, because the default branch or URLs can move during the lookup.
+remote_unchanged() {
+    local seen="$remote $default $base"$'\n'"$fetch_url"$'\n'"$push_url"
+    local remote default base github_repo snapshot fetch_url push_url
+    remote_base </dev/null >&2 &&
+        [[ "$seen" == "$remote $default $base"$'\n'"$fetch_url"$'\n'"$push_url" ]]
 }
 
 merge_evidence() {
