@@ -24,7 +24,13 @@ check() {
 }
 absent() { [[ ! -e "$1" ]]; }
 present() { [[ -d "$1" ]]; }
-registered() { git -C "$app" worktree list --porcelain | grep -Fxq "worktree $1"; }
+registered() {
+    local record
+    while IFS= read -r -d '' record; do
+        [[ "$record" == "worktree $1" ]] && return 0
+    done < <(git -C "$app" worktree list --porcelain -z)
+    return 1
+}
 unregistered() { ! registered "$1"; }
 local_branch() { git -C "$app" show-ref --verify --quiet "refs/heads/$1"; }
 remote_branch() { git --git-dir="$tmp/origin.git" show-ref --verify --quiet "refs/heads/$1"; }
@@ -1184,6 +1190,15 @@ for cause in refused partial; do
     check "$cause purge keeps the branch" local_branch stale/r
     chmod -R u+w "$app/.git"
 done
+
+make_cleanup_fixture unusual-path
+unusual_path=$fixture/scan/$'line\nwith\037separator'
+git -C "$app" worktree move "$wt" "$unusual_path"
+wt=$unusual_path
+run_cleanup gsl-tidy
+check 'worktree with newline and unit separator is removed safely' absent "$wt"
+check 'unusual worktree path is no longer registered' unregistered "$wt"
+check 'branch of unusual worktree is deleted after removal' no_local_branch feat/x
 
 printf '\n'
 if (( failures )); then

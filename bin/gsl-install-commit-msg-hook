@@ -50,6 +50,33 @@ gsl_root=$(cd -P -- "$(dirname -- "$script")/.." && pwd) || exit 1
 hook_source=$gsl_root/bin/gsl-commit-msg-hook
 hook_marker='# Managed by gsl-tools: commit-msg Commitlint'
 legacy_hook_marker='# Managed by gsl-tools: commit-msg line limit'
+worktree_listing=''
+hook_snapshot=''
+tmp=''
+
+cleanup() {
+    [[ -z "$worktree_listing" ]] || rm -f -- "$worktree_listing"
+    [[ -z "$hook_snapshot" ]] || rm -f -- "$hook_snapshot"
+    [[ -z "$tmp" ]] || rm -f -- "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+restore_displaced_hook() {
+    local displaced=$1 link
+    [[ ! -e "$hook_path" && ! -L "$hook_path" ]] || return 1
+    if [[ -L "$displaced" ]]; then
+        link=$(readlink "$displaced") || return 1
+        ln -s "$link" "$hook_path" || return 1
+    elif [[ -f "$displaced" ]]; then
+        ln "$displaced" "$hook_path" || return 1
+    else
+        return 1
+    fi
+    rm -f -- "$displaced" && rmdir -- "${displaced%/*}"
+}
 
 if ! command -v git >/dev/null 2>&1; then
     printf 'Git is required.\n' >&2
@@ -63,15 +90,19 @@ if git -C "$repo_root" config --get core.hooksPath >/dev/null 2>&1; then
     printf 'A custom core.hooksPath is configured; refusing to change hook configuration.\n' >&2
     exit 1
 fi
-worktrees=$(git -C "$repo_root" worktree list --porcelain) || {
-    printf 'Could not list linked worktrees.\n' >&2
+worktree_listing=$(mktemp "${TMPDIR:-/tmp}/gsl-install-worktrees.XXXXXX") || {
+    printf 'Could not create a linked-worktree inventory.\n' >&2
     exit 1
 }
+if ! git -C "$repo_root" worktree list --porcelain -z > "$worktree_listing"; then
+    printf 'Could not list linked worktrees.\n' >&2
+    exit 1
+fi
 ready=true
-while IFS= read -r line; do
-    case "$line" in
+while IFS= read -r -d '' record; do
+    case "$record" in
         'worktree '*)
-            worktree=${line#worktree }
+            worktree=${record#worktree }
             if [[ ! -d "$worktree" ]]; then
                 printf 'Linked worktree is unavailable: %s\n' "$worktree" >&2
                 ready=false
@@ -91,7 +122,9 @@ while IFS= read -r line; do
             fi
             ;;
     esac
-done <<< "$worktrees"
+done < "$worktree_listing"
+rm -f -- "$worktree_listing"
+worktree_listing=''
 if [[ "$ready" != true ]]; then
     printf 'Install policy dependencies in every linked worktree, then retry.\n' >&2
     exit 1
@@ -121,11 +154,61 @@ if [[ "$dry_run" == true ]]; then
     exit 0
 fi
 
+if [[ "$action" == Refresh ]]; then
+    hook_snapshot=$(mktemp "$hook_path.snapshot.XXXXXX") || {
+        printf 'Could not snapshot the managed commit-msg hook at %s.\n' "$hook_path" >&2
+        exit 1
+    }
+    if ! cp "$hook_path" "$hook_snapshot" || {
+        ! grep -Fqx "$hook_marker" "$hook_snapshot" && ! grep -Fqx "$legacy_hook_marker" "$hook_snapshot"
+    }; then
+        printf 'The managed commit-msg hook changed during installation; refusing to replace it at %s.\n' "$hook_path" >&2
+        exit 1
+    fi
+fi
+
 mkdir -p "$(dirname -- "$hook_path")"
 tmp=$(mktemp "$hook_path.tmp.XXXXXX")
-trap 'rm -f "$tmp"' EXIT HUP INT TERM
 cp "$hook_source" "$tmp"
 chmod 755 "$tmp"
-mv -f "$tmp" "$hook_path"
-trap - EXIT HUP INT TERM
+if [[ "$action" == Install ]]; then
+    if ! ln "$tmp" "$hook_path"; then
+        printf 'A commit-msg hook appeared during installation; refusing to replace it at %s.\n' "$hook_path" >&2
+        exit 1
+    fi
+else
+    holding=$(mktemp -d "$hook_path.gsl-install.XXXXXX") || {
+        printf 'Could not prepare a safe managed-hook refresh at %s.\n' "$hook_path" >&2
+        exit 1
+    }
+    displaced=$holding/original
+    if ! mv "$hook_path" "$displaced"; then
+        rmdir -- "$holding"
+        printf 'Could not safely refresh the managed commit-msg hook at %s.\n' "$hook_path" >&2
+        exit 1
+    fi
+    if [[ -L "$displaced" || ! -f "$displaced" ]] || ! cmp -s "$displaced" "$hook_snapshot" || {
+        ! grep -Fqx "$hook_marker" "$displaced" && ! grep -Fqx "$legacy_hook_marker" "$displaced"
+    }; then
+        if ! restore_displaced_hook "$displaced"; then
+            printf 'Hook changed during installation; preserved it at %s.\n' "$displaced" >&2
+        fi
+        printf 'The commit-msg hook changed during installation; refusing to replace it at %s.\n' "$hook_path" >&2
+        exit 1
+    fi
+    if ! ln "$tmp" "$hook_path"; then
+        if [[ ! -e "$hook_path" && ! -L "$hook_path" ]]; then
+            if ! restore_displaced_hook "$displaced"; then
+                printf 'Could not restore the previous hook; preserved it at %s.\n' "$displaced" >&2
+            fi
+        else
+            rm -f -- "$displaced"
+            rmdir -- "$holding"
+        fi
+        printf 'A commit-msg hook changed during installation; refusing to replace it at %s.\n' "$hook_path" >&2
+        exit 1
+    fi
+    rm -f -- "$displaced"
+    rmdir -- "$holding"
+fi
 printf '%s commit-msg hook at %s\n' "$action" "$hook_path"

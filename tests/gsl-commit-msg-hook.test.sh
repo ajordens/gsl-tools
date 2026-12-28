@@ -32,9 +32,8 @@ repo_init() {
     git -C "$repo" config user.email test@example.invalid
 }
 
-repo_with_commitlint() {
+policy_files() {
     local repo=$1
-    repo_init "$repo"
     mkdir -p "$repo/node_modules/.bin"
     : > "$repo/commitlint.config.mjs"
     cat > "$repo/node_modules/.bin/commitlint" <<'SH'
@@ -49,6 +48,11 @@ fi
 exit 0
 SH
     chmod +x "$repo/node_modules/.bin/commitlint"
+}
+
+repo_with_commitlint() {
+    repo_init "$1"
+    policy_files "$1"
 }
 
 hook_path() {
@@ -146,6 +150,77 @@ repo_dry=$tmp/repo-dry-run
 repo_with_commitlint "$repo_dry"
 "$installer" --cwd "$repo_dry" --dry-run > "$tmp/dry-run.out"
 check 'dry run leaves hooks uninstalled' test ! -e "$(hook_path "$repo_dry")"
+
+repo_unusual=$tmp/repo-with-unusual-worktree
+repo_with_commitlint "$repo_unusual"
+git -C "$repo_unusual" commit --allow-empty -q -m 'chore: initialize unusual worktree fixture'
+unusual_worktree=$tmp/$'worktree\nwith\037separator'
+git -C "$repo_unusual" worktree add -q -b unusual "$unusual_worktree" HEAD
+policy_files "$unusual_worktree"
+"$installer" --cwd "$repo_unusual" > "$tmp/unusual-worktree.out"
+check 'installer accepts linked worktree paths with newline and unit separator' test -x "$(hook_path "$repo_unusual")"
+
+mkdir "$tmp/race-bin"
+cat > "$tmp/race-bin/cp" <<'SH'
+#!/bin/sh
+real_cp=${GSL_REAL_CP:?}
+"$real_cp" "$@" || exit
+case "${2:-}" in
+    "$GSL_RACE_HOOK".tmp.*)
+        case "${GSL_RACE_MODE:-}" in
+            new|changed)
+                "$real_cp" "$GSL_RACE_SOURCE" "$GSL_RACE_HOOK" || exit
+                chmod 755 "$GSL_RACE_HOOK"
+                ;;
+            signal) kill -"$GSL_SIGNAL" "$PPID" ;;
+        esac
+        ;;
+esac
+SH
+chmod +x "$tmp/race-bin/cp"
+real_cp=$(command -v cp)
+repo_race_new=$tmp/repo-race-new-hook
+repo_with_commitlint "$repo_race_new"
+race_hook=$(hook_path "$repo_race_new")
+race_source=$tmp/concurrent-hook
+printf '#!/bin/sh\n# concurrent unmanaged hook\nexit 0\n' > "$race_source"
+if GSL_REAL_CP=$real_cp GSL_RACE_MODE=new GSL_RACE_HOOK=$race_hook GSL_RACE_SOURCE=$race_source \
+    PATH="$tmp/race-bin:$PATH" "$installer" --cwd "$repo_race_new" > "$tmp/race-new.out" 2>&1; then
+    race_new_status=0
+else
+    race_new_status=$?
+fi
+check 'new concurrent unmanaged hook makes installation fail' test "$race_new_status" -ne 0
+check 'new concurrent unmanaged hook remains unchanged' cmp -s "$race_hook" "$race_source"
+
+repo_race_changed=$tmp/repo-race-changed-hook
+repo_with_commitlint "$repo_race_changed"
+race_hook=$(hook_path "$repo_race_changed")
+mkdir -p "$(dirname -- "$race_hook")"
+printf '#!/bin/sh\n# Managed by gsl-tools: commit-msg Commitlint\nexit 0\n' > "$race_hook"
+chmod 755 "$race_hook"
+printf '#!/bin/sh\n# changed unmanaged hook\nexit 0\n' > "$race_source"
+if GSL_REAL_CP=$real_cp GSL_RACE_MODE=changed GSL_RACE_HOOK=$race_hook GSL_RACE_SOURCE=$race_source \
+    PATH="$tmp/race-bin:$PATH" "$installer" --cwd "$repo_race_changed" > "$tmp/race-changed.out" 2>&1; then
+    race_changed_status=0
+else
+    race_changed_status=$?
+fi
+check 'managed hook changed during installation makes refresh fail' test "$race_changed_status" -ne 0
+check 'changed unmanaged hook remains unchanged after failed refresh' cmp -s "$race_hook" "$race_source"
+
+for signal in HUP INT TERM; do
+    repo_signal=$tmp/repo-signal-$signal
+    repo_with_commitlint "$repo_signal"
+    if GSL_REAL_CP=$real_cp GSL_RACE_MODE=signal GSL_SIGNAL=$signal GSL_RACE_HOOK="$(hook_path "$repo_signal")" \
+        PATH="$tmp/race-bin:$PATH" "$installer" --cwd "$repo_signal" > "$tmp/signal-$signal.out" 2>&1; then
+        signal_status=0
+    else
+        signal_status=$?
+    fi
+    check "$signal cancellation exits nonzero" test "$signal_status" -ne 0
+    check "$signal cancellation does not install the hook" test ! -e "$(hook_path "$repo_signal")"
+done
 
 mkdir "$tmp/bin"
 DEST_DIR="$tmp/bin" "$root/setup.sh" > /dev/null
