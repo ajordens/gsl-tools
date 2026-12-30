@@ -1,0 +1,4 @@
+# Checks that Factory runs before it publishes a change. Factory reads this file from the route's base branch.
+factory:
+  checks:
+    tests: [make, test]
