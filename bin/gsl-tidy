@@ -5,6 +5,7 @@ set -o pipefail
 usage() {
     printf '%s\n' \
         'Usage: gsl-tidy [--cwd DIR] [--auto-cleanup] [--stash-dirty|--no-stash-dirty] [--dry-run]' \
+        '       gsl-tidy [--cwd DIR] --candidates' \
         '' \
         'Housekeeping for Git checkouts at and below the selected directory.' \
         'For each primary checkout, fetch and prune remote-tracking refs, then remove linked worktrees' \
@@ -14,23 +15,30 @@ usage() {
         'and deletes verified merged local and remote branches.' \
         'Merged means Git ancestry or, with authenticated gh, a merged GitHub.com PR for the exact tip.' \
         'Dirty worktrees are never removed; eligible ones are updated locally by default.' \
-        'Locked, mid-operation, unmerged, and detached worktrees stay, as do branches that' \
-        'are only an ancestor of the default branch (a fresh branch looks like a fast-forward merge).' \
+        'Locked, mid-operation and unmerged worktrees stay, as do branches that are only' \
+        'an ancestor of the default branch (a fresh branch looks like a fast-forward merge).' \
+        'Detached worktrees are kept unless --auto-cleanup verifies Orca inactivity and ancestry.' \
         'Every removal is rechecked first. Anything changed or unverifiable is kept with its branch.' \
         '' \
         '  --cwd DIR       Scan DIR instead of the current directory.' \
-        '  --auto-cleanup  Remove verified merged worktrees and branches without prompting.' \
+        '  --auto-cleanup  Clean up without prompting. Linked worktree removal also requires verified Orca inactivity.' \
         '  --stash-dirty     Enable local-only updates for eligible dirty checkouts (default).' \
         '  --no-stash-dirty  Skip dirty checkouts without stashing or rebasing.' \
         '  --dry-run         Fetch and report planned changes without removing, rebasing, or pushing.' \
         '' \
-        'Without a terminal, report candidates but do not delete unless --auto-cleanup is set.'
+        'Without a terminal, report candidates but do not delete unless --auto-cleanup is set.' \
+        '' \
+        '  --candidates    Read-only report of inactive local Orca worktrees older than 72 hours.' \
+        'The report covers Orca worktree paths at and below DIR. It does not fetch, rebase, prune,' \
+        'or change refs. Use it separately from normal tidy options.'
 }
 
 scan_dir=.
 auto_cleanup=false
 stash_dirty=true
 dry_run=false
+candidates=false
+normal_option=false
 while (( $# )); do
     case "$1" in
         --cwd)
@@ -41,10 +49,11 @@ while (( $# )); do
             scan_dir=$2
             shift
             ;;
-        --auto-cleanup) auto_cleanup=true ;;
-        --stash-dirty) stash_dirty=true ;;
-        --no-stash-dirty) stash_dirty=false ;;
-        --dry-run) dry_run=true ;;
+        --auto-cleanup) normal_option=true; auto_cleanup=true ;;
+        --stash-dirty) normal_option=true; stash_dirty=true ;;
+        --no-stash-dirty) normal_option=true; stash_dirty=false ;;
+        --dry-run) normal_option=true; dry_run=true ;;
+        --candidates) candidates=true ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
@@ -61,9 +70,18 @@ gsl_root=$(cd -P -- "$(dirname -- "$script")/.." && pwd) || exit 1
 # shellcheck source=../lib/gsl-git.sh
 source "$gsl_root/lib/gsl-git.sh"
 
+if "$auto_cleanup"; then
+    caller_dir=$(pwd -P && printf '.') || exit 1
+    caller_dir=${caller_dir%$'\n.'}
+fi
 [[ "$scan_dir" == /* ]] || scan_dir=./$scan_dir
 cd -- "$scan_dir" || exit 2
 scan_dir=$(pwd -P)
+
+if "$candidates" && "$normal_option"; then
+    printf '%s\n' '--candidates cannot be combined with normal tidy options.' >&2
+    exit 2
+fi
 
 if ! command -v git >/dev/null 2>&1; then
     printf 'Git is required.\n' >&2
@@ -73,6 +91,14 @@ fi
 for var in $(git rev-parse --local-env-vars); do
     unset "$var"
 done
+
+if "$candidates"; then
+    if ! command -v node >/dev/null 2>&1; then
+        printf 'Node.js is required for --candidates.\n' >&2
+        exit 1
+    fi
+    exec node "$gsl_root/lib/gsl-orca-tidy.mjs" report "$scan_dir"
+fi
 
 if ( : </dev/tty ) 2>/dev/null; then
     exec 3</dev/tty
@@ -240,8 +266,11 @@ worktree_unlocked() (
     git_dir=$(git rev-parse --absolute-git-dir) || keep 'could not inspect dirty-update recovery lock'
     recovery_lock=$git_dir/gsl-rebase-stash-dirty.lock
     [[ ! -e "$recovery_lock" && ! -L "$recovery_lock" ]] || keep 'dirty-update recovery lock exists'
-    branch_lock=$(git rev-parse --git-path "refs/heads/$2.lock") || keep 'could not inspect Git locks'
-    if git_operation_active || [[ -e "$branch_lock" ]]; then
+    branch_lock=''
+    if [[ -n "$2" ]]; then
+        branch_lock=$(git rev-parse --git-path "refs/heads/$2.lock") || keep 'could not inspect Git locks'
+    fi
+    if git_operation_active || [[ -e "$branch_lock" || -L "$branch_lock" ]]; then
         keep 'Git operation or lock in progress'
     fi
 )
@@ -264,31 +293,48 @@ worktree_idle() (
     # git status does not report edits to entries with these index flags.
     flagged=$(git ls-files -v | LC_ALL=C sed -n '/^[a-zS] /p') || keep 'could not inspect the index'
     [[ -z "$flagged" ]] || keep 'assume-unchanged or skip-worktree entries can hide edits'
-    [[ $(git symbolic-ref --quiet HEAD) == "refs/heads/$2" && $(git rev-parse --verify HEAD) == "$3" ]] ||
-        keep 'branch or tip changed'
+    branch_ref=$(git symbolic-ref --quiet HEAD)
+    branch_status=$?
+    if [[ -n "$2" ]]; then
+        [[ "$branch_status" == 0 && "$branch_ref" == "refs/heads/$2" ]] || keep 'branch or tip changed'
+    else
+        [[ "$branch_status" == 1 ]] || keep 'branch or tip changed'
+    fi
+    [[ $(git rev-parse --verify HEAD) == "$3" ]] || keep 'branch or tip changed'
     worktree_unlocked "$path" "$2"
 )
 
 # Set the caller's evidence variable when merging is proven for worktree $1 on branch $2 at tip $3.
 # Uses the caller's base, default and github_repo from remote_base.
 worktree_evidence() {
-    local commits
-    evidence=$(merge_evidence "$base" "$default" "$github_repo" "$2" "$3") || return 1
+    local commits pr_repo=$github_repo
+    [[ -n "$2" ]] || pr_repo=''
+    evidence=$(merge_evidence "$base" "$default" "$pr_repo" "$2" "$3") || return 1
     [[ "$evidence" == 'Git ancestry' ]] || return 0
     # A branch whose tip is on the default branch's first-parent history is either a fresh
     # branch or a fast-forward merge, and Git cannot tell them apart. Only a real merge commit
     # or a merged pull request proves the work was merged.
-    commits=$(git rev-list --first-parent "$base") || return 1
+    if "$auto_cleanup" && ! "$dry_run"; then
+        commits=$(git --no-replace-objects rev-list --first-parent "$base") || return 1
+    else
+        commits=$(git rev-list --first-parent "$base") || return 1
+    fi
     [[ $'\n'"$commits"$'\n' == *$'\n'"$3"$'\n'* ]] || return 0
-    printf 'Skip worktree %s: %s has no commits of its own on the default branch.\n' "$1" "$2"
+    printf 'Skip worktree %s: %s has no commits of its own on the default branch.\n' "$1" "${2:-detached HEAD}"
     return 1
 }
 
-# Repeat every check at the point of removal, because lookups and prompts take time. The
-# registration and locks are read last, so they are the freshest facts when Git removes the
-# directory.
+orca_worktree_gate() {
+    if ! command -v node >/dev/null 2>&1; then
+        printf 'Skip worktree %s: Node.js is unavailable for Orca checks.\n' "$2" >&2
+        return 1
+    fi
+    node "$gsl_root/lib/gsl-orca-tidy.mjs" "$@"
+}
+
+# Registration and locks are checked last, after evidence lookups and the Orca recheck.
 worktree_still_removable() {
-    local remote default base github_repo snapshot fetch_url push_url evidence
+    local remote default base github_repo snapshot fetch_url push_url evidence checked_at
     if ! remote_base || ! worktree_evidence "$@" || ! remote_unchanged; then
         printf 'Skip worktree %s: could not reconfirm merge evidence.\n' "$1"
         return 1
@@ -298,26 +344,52 @@ worktree_still_removable() {
         printf 'Skip worktree %s: its registration changed or could not be read.\n' "$1"
         return 1
     fi
-    worktree_unlocked "$1" "$2"
+    if [[ -n "$4" ]]; then
+        checked_at=$SECONDS
+        orca_worktree_gate recheck "$1" "$2" "$3" "$caller_dir" "$scan_dir" "$4" || return 1
+        if ! remote_unchanged; then
+            printf 'Skip worktree %s: could not reconfirm merge evidence.\n' "$1"
+            return 1
+        fi
+        worktree_idle "$1" "$2" "$3" || return 1
+        registration_unchanged "$1" "$2" "$3" '' || {
+            printf 'Skip worktree %s: its registration changed or could not be read.\n' "$1"
+            return 1
+        }
+    fi
+    worktree_unlocked "$1" "$2" || return 1
+    if [[ -n "$4" ]] && (( SECONDS - checked_at >= 30 )); then
+        printf 'Skip worktree %s: final activity or merge evidence is stale.\n' "$1"
+        return 1
+    fi
 }
 
 # Remove one registered worktree if it is merged and idle. Returns 0 if removed, 1 if kept and
 # 2 if Git failed to remove it. Uses the caller's base, default and github_repo.
 remove_worktree() {
-    local path=$1 branch=$2 tip=$3 flags=$4 evidence
+    local path=$1 branch=$2 tip=$3 flags=$4 evidence orca_snapshot=''
     if [[ "$flags" == *locked* ]]; then
         printf 'Skip worktree %s: locked.\n' "$path"
         return 1
     fi
-    if [[ -z "$branch" ]]; then
+    if [[ -z "$branch" ]] && { ! "$auto_cleanup" || "$dry_run"; }; then
         printf 'Skip worktree %s: detached HEAD (tools such as Factory park work there).\n' "$path"
         return 1
     fi
     worktree_idle "$path" "$branch" "$tip" || return 1
-    worktree_evidence "$path" "$branch" "$tip" || return 1
-    printf 'Merged worktree: %s (%s, %s)\n' "$path" "$branch" "$evidence"
+    if "$auto_cleanup" && ! "$dry_run"; then
+        orca_snapshot=$(orca_worktree_gate snapshot "$path" "$branch" "$tip" "$caller_dir" "$scan_dir") || return 1
+        [[ -n "$orca_snapshot" ]] || return 1
+    fi
+    if ! worktree_evidence "$path" "$branch" "$tip"; then
+        if [[ -n "$orca_snapshot" ]]; then
+            printf 'Skip worktree %s: no verified merge evidence.\n' "$path"
+        fi
+        return 1
+    fi
+    printf 'Merged worktree: %s (%s, %s)\n' "$path" "${branch:-detached HEAD}" "$evidence"
     confirm_delete "worktree $path" || return 1
-    worktree_still_removable "$path" "$branch" "$tip" </dev/null || return 1
+    worktree_still_removable "$path" "$branch" "$tip" "$orca_snapshot" </dev/null || return 1
     git worktree remove -- "$path" || return 2
 }
 

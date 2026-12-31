@@ -71,6 +71,7 @@ on_lookup() {
 run_cleanup() {
     local tool=$1
     GSL_REAL_GIT=$real_git GSL_FIXTURE=$fixture PATH="$tmp/cleanup-bin:$PATH" \
+        ORCA_CLI_COMMAND="$root/tests/lib/gsl-test-orca.cjs" GSL_ORCA_TEST_REPO="$app" \
         TMPDIR="$fixture/tmp" GIT_ALLOW_PROTOCOL=ssh \
         GIT_SSH_COMMAND="$tmp/cleanup-bin/ssh" GIT_SSH_VARIANT=simple \
         "$root/bin/$tool" --cwd "$fixture/scan" --auto-cleanup "${@:2}" > "$fixture/out" 2>&1 </dev/null || true

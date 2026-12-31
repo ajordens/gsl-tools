@@ -60,7 +60,8 @@ mkdir "$recovery_git_dir/gsl-rebase-stash-dirty.lock"
 printf 'phase=rebasing\nid=recovery-test\nmessage=gsl-rebase-stash-dirty:recovery-test\n' \
     > "$recovery_git_dir/gsl-rebase-stash-dirty.lock/state"
 
-if "$root/bin/gsl-tidy" --cwd "$tmp/scan" --auto-cleanup > "$tmp/run.out" 2>&1 </dev/null; then
+if ORCA_CLI_COMMAND="$root/tests/lib/gsl-test-orca.cjs" GSL_ORCA_TEST_REPO="$app" \
+    "$root/bin/gsl-tidy" --cwd "$tmp/scan" --auto-cleanup > "$tmp/run.out" 2>&1 </dev/null; then
     recovery_tidy_status=0
 else
     recovery_tidy_status=$?
@@ -84,7 +85,8 @@ check 'keeps the branch of the recovery-locked worktree' local_branch feat/recov
 check 'keeps the unmerged branch' remote_branch feat/open
 check 'never touches the default branch' remote_branch main
 
-if "$root/bin/gsl-tidy" --cwd "$tmp/scan" --auto-cleanup > "$tmp/again.out" 2>&1 </dev/null; then
+if ORCA_CLI_COMMAND="$root/tests/lib/gsl-test-orca.cjs" GSL_ORCA_TEST_REPO="$app" \
+    "$root/bin/gsl-tidy" --cwd "$tmp/scan" --auto-cleanup > "$tmp/again.out" 2>&1 </dev/null; then
     recovery_tidy_again_status=0
 else
     recovery_tidy_again_status=$?
