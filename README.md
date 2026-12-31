@@ -11,6 +11,8 @@ Small command-line tools for Graystone Labs. `make install` links every executab
 
 The cleanup tools ask before deleting when a terminal is available, report only when there is none, and delete without asking only with `--auto-cleanup`. Eligible rebases and leased pushes run without approval. `--dry-run` fetches and reports but does not rebase, push, or delete.
 
+If repository discovery fails, `gsl-tidy` stops before fetching. If it cannot complete the list of branches to keep, it returns an error and disables branch deletion for the entire run. Eligible rebases and pushes can still run in that case. Even with a complete list, `gsl-tidy` deletes branches only in repositories whose worktrees it inventoried.
+
 ## Local Orca worktrees
 
 Run `gsl-tidy --cwd DIR --candidates` for a read-only report. It lists linked local Orca Git worktrees at and below `DIR` whose last activity is strictly more than 72 hours ago and whose Orca host verifies no working, waiting, or blocked agent, no live terminal, and no workspace-attributed listening port. The report identifies each candidate by physical path and local branch (or detached HEAD). It lists missing or ambiguous evidence separately. Dirty state, commits ahead of the locally cached upstream, linked PR state, and bot association are reported without affecting eligibility. Neither Orca's native cleanup policy nor its timers are consulted.

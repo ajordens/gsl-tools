@@ -785,14 +785,28 @@ merge_still_proven() {
     return 1
 }
 
-# gsl-tidy lists the branches whose worktrees it kept. An unreadable list keeps every branch.
+# In the kept-branch list, an empty branch certifies that the repository was inventoried.
+# An empty directory ends the list. Require both before treating a branch as unprotected.
 branch_kept() {
-    local status
+    local kept_common kept_branch inventoried=false
     [[ -n "${GSL_KEEP_BRANCHES_FILE:-}" ]] || return 1
-    grep -Fxq -- "$1"$'\037'"$2" "$GSL_KEEP_BRANCHES_FILE" 2>/dev/null
-    status=$?
-    (( status != 1 )) || return 1
+    if [[ -f "$GSL_KEEP_BRANCHES_FILE" ]]; then
+        while IFS= LC_ALL=C read -r -d '' kept_common; do
+            if [[ -z "$kept_common" ]]; then
+                "$inventoried" && return 1
+                break
+            fi
+            IFS= LC_ALL=C read -r -d '' kept_branch || break
+            [[ "$kept_common" == "$1" ]] || continue
+            if [[ -z "$kept_branch" ]]; then
+                inventoried=true
+            elif [[ "$kept_branch" == "$2" ]]; then
+                break
+            fi
+        done 2>/dev/null < "$GSL_KEEP_BRANCHES_FILE"
+    fi
     printf 'Keep branch %s: gsl-tidy kept its worktree, or could not record what it kept.\n' "$2"
+    return 0
 }
 
 # Succeed unless no worktree of the repository with common directory $1 has branch ref $2 checked
@@ -890,7 +904,8 @@ clean_branches() {
         return 1
     fi
 
-    common=$(common_git_dir) || return 1
+    common=$(common_git_dir && printf '.') || return 1
+    common=${common%$'\n.'}
     local_refs=$(git for-each-ref --format='%(objectname)%09%(refname)' refs/heads/) || return 1
     while IFS=$'\t' read -r tip ref; do
         [[ "$ref" == refs/heads/* ]] || continue
@@ -966,7 +981,7 @@ sync_repo() (
 
 find . -name .git -prune -print0 | (
     failed=0
-    while IFS= read -r -d '' marker; do
+    while IFS= LC_ALL=C read -r -d '' marker; do
         [[ -d "$marker" || -f "$marker" ]] || continue
         sync_repo "${marker%/.git}" </dev/null
         case $? in
