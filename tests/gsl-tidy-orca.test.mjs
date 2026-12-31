@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -266,6 +266,36 @@ test('detached unmerged tip is retained even when it has no local branch', t => 
     assert.doesNotMatch(run.output, /Merged worktree:/);
     assert(f.registered());
     assert.equal(git(f.workspace, 'rev-parse', 'HEAD'), f.tip);
+});
+
+test('interrupting a deletion prompt stops tidy, including delegated branch cleanup', async t => {
+    for (const target of ['worktree', 'branch']) {
+        await t.test(target, t => {
+            const f = fixture(t);
+            if (target === 'branch') git(f.repo, 'worktree', 'remove', f.workspace);
+            git(f.repo, 'branch', 'z-later', 'main');
+            const prompts = join(f.root, 'prompts');
+            const scratch = join(f.root, 'tmp');
+            mkdirSync(scratch);
+            writeFileSync(join(f.root, 'gum'), '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$GSL_TEST_PROMPTS"\nexit 130\n', { mode: 0o755 });
+            const args = process.platform === 'darwin'
+                ? ['-q', '/dev/null', tidy, '--cwd', f.root]
+                : ['-q', '-e', '-c', 'exec "$GSL_TEST_TIDY" --cwd "$GSL_TEST_ROOT"', '/dev/null'];
+            const run = spawnSync('script', args, {
+                cwd: f.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000,
+                env: { ...process.env, PATH: `${f.root}:${process.env.PATH}`, GSL_TEST_PROMPTS: prompts,
+                    GSL_TEST_TIDY: tidy, GSL_TEST_ROOT: f.root, SHELL: '/bin/sh', TMPDIR: scratch },
+            });
+            assert.ifError(run.error);
+            assert.equal(run.status, 130, run.stdout + run.stderr);
+            const prompt = readFileSync(prompts, 'utf8');
+            assert.ok(prompt.startsWith(`confirm --default=false Delete ${target === 'branch' ? 'local branch' : 'worktree'} `), prompt);
+            assert.doesNotMatch(prompt, /z-later/u);
+            assert.equal(f.registered(), target === 'worktree');
+            assert.equal(f.branch(), f.tip);
+            assert.deepEqual(readdirSync(scratch), []);
+        });
+    }
 });
 
 test('default dry run still fetches and does not consult Orca; modes cannot compose', t => {
