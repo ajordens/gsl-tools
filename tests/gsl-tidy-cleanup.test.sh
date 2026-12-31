@@ -91,6 +91,20 @@ check 'eligible worktree registration is gone' unregistered "$wt"
 check 'eligible local branch is deleted' no_local_branch feat/x
 check 'eligible remote branch is deleted' no_remote_branch feat/x
 
+make_cleanup_fixture protected-branches
+(
+    cd -- "$app"
+    git config --add gsl.protectedBranch 'release/*'
+    git branch production main~1
+    git branch release/current main~1
+    git push -q "$fixture/origin.git" production release/current
+)
+run_cleanup gsl-tidy
+for branch in production release/current; do
+    check "protected branch $branch stays locally" local_branch "$branch"
+    check "protected branch $branch stays on origin" remote_branch "$branch"
+done
+
 while IFS='|' read -r name reason change; do
     make_cleanup_fixture "$name"
     on_lookup "$change"
@@ -188,12 +202,15 @@ for state in rebase-merge/head-name BISECT_START; do
     value=refs/heads/feat/x
     [[ "$state" != BISECT_START ]] || value=feat/x
     echo "$value" > "$app/.git/worktrees/zz-wt/$state"
-    run_cleanup gsl-rebase
-    check "branch a worktree is using through $state is kept" local_branch feat/x
+    CDPATH=. run_cleanup gsl-rebase
+    check "branch a worktree is using through $state is kept with CDPATH set" local_branch feat/x
 done
 
 # A default branch that moves while the final lookup runs invalidates that lookup.
 export MUTATE_ON=2
+branch_fixture late-protection 'git -C "$app" config --add gsl.protectedBranch "feat/*"'
+check 'branch protected during final evidence lookup stays locally' local_branch feat/x
+check 'branch protected during final evidence lookup stays on origin' remote_branch feat/x
 rewind='git --git-dir="$fixture/origin.git" update-ref refs/heads/main "$(git -C "$app" rev-parse main~1)"'
 make_cleanup_fixture late-rewind
 on_lookup "$rewind"
@@ -350,8 +367,8 @@ check 'checkout restored during removal keeps its registration' registered "$fix
 check 'restored checkout still works' git -C "$fixture/scan/r" status --porcelain
 
 stale_fixture eligible-stale
-run_cleanup gsl-tidy
-check 'eligible stale registration is removed' unregistered "$fixture/scan/r"
+CDPATH=. run_cleanup gsl-tidy
+check 'eligible stale registration is removed with CDPATH set' unregistered "$fixture/scan/r"
 check 'removing a registration never touches the moved checkout' test -f "$fixture/elsewhere/keep.local"
 check 'removal leaves no holding directory' bash -c 'test ! -e "$1/.git/gsl-tidy-pruning"' _ "$app"
 

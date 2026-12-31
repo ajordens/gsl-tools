@@ -1,11 +1,11 @@
 # Shared helpers for the gsl Git tools. Source this file; do not execute it.
 #
 # confirm_delete reads the caller's dry_run, auto_cleanup, and interactive variables and file
-# descriptor 3 (the terminal). remote_base sets the caller's remote, default, base, fetch_url,
-# push_url, github_repo, and snapshot variables.
+# descriptor 3 (the terminal). A cancelled prompt exits the repository subprocess with status 130.
+# remote_base sets the caller's remote, default, base, fetch_url, push_url, github_repo, and snapshot variables.
 
 confirm_delete() {
-    local answer
+    local answer status
     if "$dry_run"; then
         return 1
     elif "$auto_cleanup"; then
@@ -14,6 +14,9 @@ confirm_delete() {
         return 1
     elif command -v gum >/dev/null 2>&1 && [[ -t 2 ]]; then
         gum confirm --default=false "Delete $1?" <&3 >&2
+        status=$?
+        (( status != 130 )) || exit 130
+        return "$status"
     else
         printf 'Delete %s? [y/N] ' "$1" >&2
         IFS= read -r answer <&3 && [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]]
