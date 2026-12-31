@@ -77,7 +77,8 @@ if "$auto_cleanup"; then
 fi
 [[ "$scan_dir" == /* ]] || scan_dir=./$scan_dir
 cd -- "$scan_dir" || exit 2
-scan_dir=$(pwd -P)
+scan_dir=$(pwd -P && printf '.') || exit 1
+scan_dir=${scan_dir%$'\n.'}
 
 if "$candidates" && "$normal_option"; then
     printf '%s\n' '--candidates cannot be combined with normal tidy options.' >&2
@@ -117,7 +118,7 @@ linked_worktrees() {
         rm -f -- "$listing"
         return 1
     fi
-    while IFS= read -r -d '' record; do
+    while IFS= LC_ALL=C read -r -d '' record; do
         if [[ -z "$record" ]]; then
             if [[ "$have_record" == true && "$skip" != true ]]; then
                 if [[ -z "$path" || -z "$tip" || "$branch_seen" != true ]]; then
@@ -164,8 +165,8 @@ registration_unchanged() {
         rm -f -- "$listing"
         return 1
     fi
-    while IFS= read -r -d '' path; do
-        if ! IFS= read -r -d '' branch || ! IFS= read -r -d '' tip || ! IFS= read -r -d '' flags; then
+    while IFS= LC_ALL=C read -r -d '' path; do
+        if ! IFS= LC_ALL=C read -r -d '' branch || ! IFS= LC_ALL=C read -r -d '' tip || ! IFS= LC_ALL=C read -r -d '' flags; then
             rm -f -- "$listing"
             return 1
         fi
@@ -397,31 +398,33 @@ remove_worktree() {
 # Tell gsl-rebase to keep this repository's branch $1, so that a worktree kept here does not lose
 # its branch by switching or moving during the run. Uses the caller's common directory.
 keep_branch() {
-    [[ -z "$1" ]] || printf '%s\037%s\n' "$common" "$1" >> "$kept_branches"
+    [[ -z "$1" ]] || printf '%s\0%s\0' "$common" "$1" >> "$kept_branches"
 }
 
 tidy_worktrees() (
-    local remote default base github_repo snapshot fetch_url push_url status common
+    local remote default base github_repo snapshot fetch_url push_url status remote_status common
     local listing stale_listing='' path branch tip flags admin failed=0 unrecorded=false
     remote_base
-    status=$?
-    if (( status == 2 )); then
-        return 0
-    elif (( status != 0 )); then
-        return 1
-    fi
-    common=$(common_git_dir) || return 1
+    remote_status=$?
+    (( remote_status == 0 || remote_status == 2 )) || return 3
+    common=$(common_git_dir && printf '.') || return 3
+    common=${common%$'\n.'}
     # Without this listing, the branches behind kept worktrees are unknown.
     listing=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-inventory.XXXXXX") || return 3
     trap 'rm -f -- "$listing" ${stale_listing:+"$stale_listing"}' EXIT
     stale_listing=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-stale.XXXXXX") || return 3
     linked_worktrees > "$listing" || return 3
+    printf '%s\0\0' "$common" >> "$kept_branches" || return 3
 
-    while IFS= read -r -d '' path; do
-        if ! IFS= read -r -d '' branch || ! IFS= read -r -d '' tip || ! IFS= read -r -d '' flags; then
+    while IFS= LC_ALL=C read -r -d '' path; do
+        if ! IFS= LC_ALL=C read -r -d '' branch || ! IFS= LC_ALL=C read -r -d '' tip || ! IFS= LC_ALL=C read -r -d '' flags; then
             failed=1
             unrecorded=true
             break
+        fi
+        if (( remote_status == 2 )); then
+            keep_branch "$branch" || unrecorded=true
+            continue
         fi
         if [[ "$flags" == *prunable* ]]; then
             if [[ "$flags" != prunable ]] || ! confirmed_absent "$path"; then
@@ -452,8 +455,8 @@ tidy_worktrees() (
     # Remove stale registrations one at a time; git worktree prune would also take registrations
     # that were never inspected.
     if [[ -s "$stale_listing" ]] && confirm_delete 'stale worktree registrations'; then
-        while IFS= read -r -d '' path; do
-            if ! IFS= read -r -d '' branch || ! IFS= read -r -d '' tip; then
+        while IFS= LC_ALL=C read -r -d '' path; do
+            if ! IFS= LC_ALL=C read -r -d '' branch || ! IFS= LC_ALL=C read -r -d '' tip; then
                 failed=1
                 unrecorded=true
                 break
@@ -475,8 +478,8 @@ tidy_worktrees() (
         done < "$stale_listing"
     else
         # A declined prune or a dry run leaves these registrations, so their branches stay too.
-        while IFS= read -r -d '' path; do
-            if ! IFS= read -r -d '' branch || ! IFS= read -r -d '' tip; then
+        while IFS= LC_ALL=C read -r -d '' path; do
+            if ! IFS= LC_ALL=C read -r -d '' branch || ! IFS= LC_ALL=C read -r -d '' tip; then
                 failed=1
                 unrecorded=true
                 break
@@ -490,33 +493,40 @@ tidy_worktrees() (
 
 tidy_repo() (
     local repo=$1
-    cd -- "$repo" || return 1
+    cd -- "$repo" && [[ -d .git ]] || return 3
     printf '\n== %s ==\n' "$repo"
-    git fetch --all --prune --no-prune-tags --no-tags --no-recurse-submodules || return 1
+    git fetch --all --prune --no-prune-tags --no-tags --no-recurse-submodules || return 3
     tidy_worktrees
 )
 
 kept_branches=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-kept.XXXXXX") || exit 1
-trap 'rm -f -- "$kept_branches"' EXIT
-
-keep_list=$kept_branches
+repo_listing=''
+trap 'rm -f -- "$kept_branches" ${repo_listing:+"$repo_listing"}' EXIT
+repo_listing=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-repos.XXXXXX") || exit 1
+if ! find . -name .git -type d -prune -print0 > "$repo_listing"; then
+    printf 'Could not complete repository discovery; no cleanup was run.\n' >&2
+    exit 1
+fi
 
 failed=0
-while IFS= read -r -d '' marker; do
-    [[ -d "$marker" ]] || continue
+kept_complete=true
+while IFS= LC_ALL=C read -r -d '' marker; do
     tidy_repo "${marker%/.git}" </dev/null
     case $? in
         0) ;;
         130) exit 130 ;;
-        3)
-            failed=1
-            # gsl-rebase keeps every branch when it cannot read the list.
-            keep_list=$kept_branches.unavailable
-            printf 'Could not record every kept branch; no branches will be deleted.\n' >&2
-            ;;
+        3) kept_complete=false ;;
         *) failed=1 ;;
     esac
-done < <(find . -name .git -type d -prune -print0)
+done < "$repo_listing"
+
+if "$kept_complete" && ! printf '\0' >> "$kept_branches"; then
+    kept_complete=false
+fi
+if ! "$kept_complete"; then
+    failed=1
+    printf 'Could not record every kept branch; no branches will be deleted.\n' >&2
+fi
 
 rebase_args=(--cwd "$scan_dir")
 "$auto_cleanup" && rebase_args+=(--auto-cleanup)
@@ -526,7 +536,7 @@ else
     rebase_args+=(--no-stash-dirty)
 fi
 "$dry_run" && rebase_args+=(--dry-run)
-GSL_KEEP_BRANCHES_FILE=$keep_list "$gsl_root/bin/gsl-rebase" "${rebase_args[@]}"
+GSL_KEEP_BRANCHES_FILE=$kept_branches "$gsl_root/bin/gsl-rebase" "${rebase_args[@]}"
 case $? in
     0) ;;
     130) exit 130 ;;

@@ -44,7 +44,10 @@ git_operation_active() {
 
 # Print the physical path of the Git directory shared by a repository's worktrees.
 common_git_dir() (
-    dir=$(git rev-parse --git-common-dir) && cd -P -- "$dir" && pwd -P
+    local dir
+    dir=$(git rev-parse --git-common-dir && printf '.') || return 1
+    dir=${dir%$'\n.'}
+    cd -P -- "$dir" && pwd -P
 )
 
 # Resolve the remote, its default branch and tip, and the GitHub repository for the repository in

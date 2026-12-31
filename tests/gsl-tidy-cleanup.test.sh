@@ -41,7 +41,7 @@ real_git=$(command -v git)
 # feat/x is squash-merged, so only the stubbed pull request proves it was merged.
 make_cleanup_fixture() {
     fixture=$tmp/cleanup-$1
-    app=$fixture/scan/app
+    app=$fixture/scan/${2:-app}
     wt=$fixture/scan/zz-wt
     mkdir -p "$fixture/scan"
     git init -q --bare -b main "$fixture/origin.git"
@@ -69,12 +69,13 @@ on_lookup() {
         "$1" > "$fixture/mutate.sh"
 }
 run_cleanup() {
-    local tool=$1
+    local tool=$1 status=0
     GSL_REAL_GIT=$real_git GSL_FIXTURE=$fixture PATH="$tmp/cleanup-bin:$PATH" \
         ORCA_CLI_COMMAND="$root/tests/lib/gsl-test-orca.cjs" GSL_ORCA_TEST_REPO="$app" \
         TMPDIR="$fixture/tmp" GIT_ALLOW_PROTOCOL=ssh \
         GIT_SSH_COMMAND="$tmp/cleanup-bin/ssh" GIT_SSH_VARIANT=simple \
-        "$root/bin/$tool" --cwd "$fixture/scan" --auto-cleanup "${@:2}" > "$fixture/out" 2>&1 </dev/null || true
+        "$root/bin/$tool" --cwd "$fixture/scan" --auto-cleanup "${@:2}" > "$fixture/out" 2>&1 </dev/null || status=$?
+    printf '%s\n' "$status" > "$fixture/status"
 }
 kept_after_change() {
     local path=$1 reason=$2
@@ -334,6 +335,84 @@ before_git 'if [[ ${1:-} == worktree && ${2:-} == list && ! -e "$GSL_FIXTURE/mut
 fi'
 run_cleanup gsl-tidy
 check 'failed first listing deletes no branches' kept_after_change "$wt" 'no branches will be deleted'
+
+make_cleanup_fixture failed-scan
+mkdir "$fixture/find-bin"
+printf '%s\n' '#!/bin/bash' "printf './app/.git\\0'" 'exit 1' > "$fixture/find-bin/find"
+chmod +x "$fixture/find-bin/find"
+before_git 'if [[ ${1:-} == fetch ]]; then touch "$GSL_FIXTURE/fetched"; fi'
+PATH="$fixture/find-bin:$PATH" run_cleanup gsl-tidy
+check 'partial discovery reports failure' grep -qx 1 "$fixture/status"
+check 'partial discovery stops before fetching' absent "$fixture/fetched"
+check 'partial discovery does not remove a worktree it found' registered "$wt"
+check 'partial discovery keeps the local branch' local_branch feat/x
+check 'partial discovery keeps the remote branch' remote_branch feat/x
+
+make_cleanup_sibling() {
+    sibling=$fixture/scan/sibling
+    git init -q --bare -b main "$fixture/other.git"
+    git -C "$app" push -q "$fixture/other.git" main
+    git clone -q "$fixture/other.git" "$sibling"
+    git -C "$sibling" branch unused main
+    git -C "$sibling" push -q origin unused
+    git -C "$sibling" remote set-url origin git@github.com:test/other
+}
+sibling_local_branch() { git -C "$sibling" show-ref --verify --quiet refs/heads/unused; }
+sibling_remote_branch() { git --git-dir="$fixture/other.git" show-ref --verify --quiet refs/heads/unused; }
+
+make_cleanup_fixture failed-fetch
+make_cleanup_sibling
+before_git 'if [[ ${1:-} == fetch && "$PWD" == "$GSL_FIXTURE/scan/app" && ! -e "$GSL_FIXTURE/mutated" ]]; then
+    "$GSL_REAL_GIT" -C "$GSL_FIXTURE/scan/zz-wt" switch -q -c feat/other
+    touch "$GSL_FIXTURE/mutated"
+    exit 1
+fi'
+run_cleanup gsl-tidy
+check 'a failed fetch followed by a successful rebase scan does not delete branches' \
+    kept_after_change "$wt" 'no branches will be deleted'
+check 'a failed fetch reports failure' grep -qx 1 "$fixture/status"
+check 'a successfully inventoried sibling keeps its local branch after a fetch failure' sibling_local_branch
+check 'a successfully inventoried sibling keeps its remote branch after a fetch failure' sibling_remote_branch
+
+make_cleanup_fixture incomplete-handoff
+git -C "$app" worktree remove "$wt"
+printf '%s\0\0%s\0%s\0' "$app/.git" "$app/.git" other > "$fixture/kept"
+GSL_KEEP_BRANCHES_FILE="$fixture/kept" run_cleanup gsl-rebase
+check 'a branch handoff without its completion marker keeps the local branch' local_branch feat/x
+check 'a branch handoff without its completion marker keeps the remote branch' remote_branch feat/x
+
+make_cleanup_fixture linked-only-scan
+git -C "$wt" switch -q --detach
+git -C "$app" branch unused main
+git -C "$app" push -q "$fixture/origin.git" unused
+run_cleanup gsl-tidy --cwd "$wt"
+check 'a repository seen only by rebase keeps its local branch' local_branch unused
+check 'a repository seen only by rebase keeps its remote branch' remote_branch unused
+
+make_cleanup_fixture colliding-common-dirs
+make_cleanup_sibling
+mv -- "$sibling/.git" "$app/.git"$'\n'
+ln -s -- "$app/.git"$'\n' "$fixture/git-alias"
+printf 'gitdir: %s\n' "$fixture/git-alias" > "$sibling/.git"
+run_cleanup gsl-tidy
+check 'a Git directory ending in newline does not inherit cleanup coverage' grep -q 'Keep branch unused' "$fixture/out"
+check 'the separate Git directory keeps its local branch' sibling_local_branch
+check 'the separate Git directory keeps its remote branch' sibling_remote_branch
+
+make_cleanup_fixture unusual-common-dir $'repo\nwith\037separator'
+git -C "$app" worktree lock "$wt"
+git -C "$app" branch unused main
+git -C "$app" push -q "$fixture/origin.git" unused
+run_cleanup gsl-tidy
+check 'a kept record from a repository with unusual path bytes does not match another local branch' no_local_branch unused
+check 'a kept record from a repository with unusual path bytes does not match another remote branch' no_remote_branch unused
+
+make_cleanup_fixture trailing-newline-scan
+git -C "$app" worktree remove "$wt"
+mkdir "$fixture/scan"$'\n'
+run_cleanup gsl-tidy --cwd "$fixture/scan"$'\n'
+check 'a scan path ending in newline does not clean its sibling repository' local_branch feat/x
+check 'a scan path ending in newline does not delete its sibling remote branch' remote_branch feat/x
 
 # A missing checkout can still have staged work in its Git directory.
 stale_fixture() {
