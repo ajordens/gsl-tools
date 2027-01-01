@@ -69,12 +69,16 @@ on_lookup() {
         "$1" > "$fixture/mutate.sh"
 }
 run_cleanup() {
+    local tool=$1
+    run_scoped "$tool" --cwd "$fixture/scan" --auto-cleanup "${@:2}"
+}
+run_scoped() {
     local tool=$1 status=0
     GSL_REAL_GIT=$real_git GSL_FIXTURE=$fixture PATH="$tmp/cleanup-bin:$PATH" \
         ORCA_CLI_COMMAND="$root/tests/lib/gsl-test-orca.cjs" GSL_ORCA_TEST_REPO="$app" \
         TMPDIR="$fixture/tmp" GIT_ALLOW_PROTOCOL=ssh \
         GIT_SSH_COMMAND="$tmp/cleanup-bin/ssh" GIT_SSH_VARIANT=simple \
-        "$root/bin/$tool" --cwd "$fixture/scan" --auto-cleanup "${@:2}" > "$fixture/out" 2>&1 </dev/null || status=$?
+        "$root/bin/$tool" "${@:2}" > "$fixture/out" 2>&1 </dev/null || status=$?
     printf '%s\n' "$status" > "$fixture/status"
 }
 kept_after_change() {
@@ -86,8 +90,8 @@ kept_after_change() {
 remote_branch() { git --git-dir="$fixture/origin.git" show-ref --verify --quiet "refs/heads/$1"; }
 
 make_cleanup_fixture eligible
-run_cleanup gsl-tidy
-check 'eligible squash-merged worktree is removed after revalidation' bash -c 'test ! -e "$1"' _ "$wt"
+run_scoped gsl-tidy --repo-root "$app" --auto-cleanup
+check 'eligible squash-merged worktree is removed after revalidation in exact mode' bash -c 'test ! -e "$1"' _ "$wt"
 check 'eligible worktree registration is gone' unregistered "$wt"
 check 'eligible local branch is deleted' no_local_branch feat/x
 check 'eligible remote branch is deleted' no_remote_branch feat/x
@@ -348,6 +352,23 @@ check 'partial discovery does not remove a worktree it found' registered "$wt"
 check 'partial discovery keeps the local branch' local_branch feat/x
 check 'partial discovery keeps the remote branch' remote_branch feat/x
 
+# Only the rebase pass sees an incomplete find of its own. It must not act on the partial list.
+git -C "$app" worktree remove "$wt"
+PATH="$fixture/find-bin:$PATH" run_cleanup gsl-rebase
+check 'partial rebase discovery reports failure' grep -qx 1 "$fixture/status"
+check 'partial rebase discovery stops before fetching' absent "$fixture/fetched"
+check 'partial rebase discovery keeps the local branch' local_branch feat/x
+check 'partial rebase discovery keeps the remote branch' remote_branch feat/x
+
+# Tidy's successful inventory cannot authorize deletions after a failed second scan.
+printf '%s\n' '#!/bin/bash' 'if [[ ! -e "$GSL_FIXTURE/first-scan" ]]; then' \
+    '    touch "$GSL_FIXTURE/first-scan"' '    exec "$GSL_REAL_FIND" "$@"' 'fi' \
+    "printf './app/.git\\0'" 'exit 1' > "$fixture/find-bin/find"
+GSL_REAL_FIND=$(command -v find) PATH="$fixture/find-bin:$PATH" run_cleanup gsl-tidy
+check 'partial second discovery reports failure' grep -qx 1 "$fixture/status"
+check 'partial second discovery keeps the local branch' local_branch feat/x
+check 'partial second discovery keeps the remote branch' remote_branch feat/x
+
 make_cleanup_sibling() {
     sibling=$fixture/scan/sibling
     git init -q --bare -b main "$fixture/other.git"
@@ -359,6 +380,75 @@ make_cleanup_sibling() {
 }
 sibling_local_branch() { git -C "$sibling" show-ref --verify --quiet refs/heads/unused; }
 sibling_remote_branch() { git --git-dir="$fixture/other.git" show-ref --verify --quiet refs/heads/unused; }
+
+make_cleanup_fixture exact-roots $'app with space\n'
+make_cleanup_sibling
+mv -- "$sibling" "$app/nested"
+sibling=$app/nested
+printf 'nested/\n' >> "$app/.git/info/exclude"
+mkdir "$fixture/find-bin" "$app/subdir" "$fixture/not-a-repo"
+printf '%s\n' '#!/bin/bash' 'touch "$GSL_FIXTURE/scanned"' 'exit 1' > "$fixture/find-bin/find"
+chmod +x "$fixture/find-bin/find"
+before_git 'if [[ ${1:-} == fetch ]]; then printf "%s\0" "$PWD" >> "$GSL_FIXTURE/fetches"; fi'
+PATH="$fixture/find-bin:$PATH" run_scoped gsl-tidy --repo-root "$app" --dry-run --no-stash-dirty
+check 'exact preview succeeds without recursive discovery in either phase' grep -qx 0 "$fixture/status"
+check 'exact preview never invokes find' absent "$fixture/scanned"
+printf '%s\0%s\0' "$app" "$app" > "$fixture/expected"
+check 'exact preview fetches only the selected root in both phases' cmp "$fixture/expected" "$fixture/fetches"
+check 'exact preview reports the merged worktree without removing it' grep -q 'Merged worktree:' "$fixture/out"
+check 'exact preview leaves the worktree registered' registered "$wt"
+check 'exact preview leaves the local branch' local_branch feat/x
+check 'exact preview leaves the remote branch' remote_branch feat/x
+
+rm -- "$fixture/fetches"
+run_scoped gsl-tidy --repo-root "$app" --repo-root "$sibling" --dry-run
+check 'exact preview accepts two distinct roots even when one is nested' grep -qx 0 "$fixture/status"
+printf '%s\0%s\0%s\0%s\0' "$app" "$sibling" "$app" "$sibling" > "$fixture/expected"
+check 'exact preview processes both explicitly listed roots in both phases' cmp "$fixture/expected" "$fixture/fetches"
+check 'exact preview leaves the explicitly listed nested local branch' sibling_local_branch
+check 'exact preview leaves the explicitly listed nested remote branch' sibling_remote_branch
+
+rm -- "$fixture/fetches"
+run_scoped gsl-tidy --cwd "$fixture/scan" --dry-run
+check 'default discovery still recurses into nested repositories' grep -Fxq '/nested ==' "$fixture/out"
+rm -- "$fixture/fetches"
+ln -s "$app" "$fixture/alias"
+for tool in gsl-tidy gsl-rebase; do
+    for invalid in "$app/subdir" "$app/." "$fixture/alias" "$fixture/missing" "$fixture/not-a-repo" "$fixture/origin.git" "$wt"; do
+        run_scoped "$tool" --repo-root "$app" --repo-root "$invalid" --auto-cleanup
+        check "$tool rejects mixed roots including $(basename -- "$invalid")" grep -qx 1 "$fixture/status"
+        check "$tool does not fetch for rejected scope" absent "$fixture/fetches"
+    done
+    run_scoped "$tool" --repo-root "$app" --cwd "$fixture/scan" --dry-run
+    check "$tool rejects combining exact and recursive scopes" grep -qx 2 "$fixture/status"
+    run_scoped "$tool" --repo-root
+    check "$tool rejects a missing exact root operand" grep -qx 2 "$fixture/status"
+done
+run_scoped gsl-tidy --repo-root "$app" --candidates
+check 'tidy rejects exact scope combined with the directory-based Orca report' grep -qx 2 "$fixture/status"
+check 'invalid scopes do not fetch' absent "$fixture/fetches"
+check 'invalid scopes leave the worktree registered' registered "$wt"
+check 'invalid scopes leave the local branch' local_branch feat/x
+check 'invalid scopes leave the remote branch' remote_branch feat/x
+
+make_cleanup_fixture exact-roots-redirect
+make_cleanup_sibling
+before_git 'if [[ ${1:-} == fetch && "$PWD" == "$GSL_FIXTURE/scan/app" ]]; then
+    mv -- "$GSL_FIXTURE/scan/sibling" "$GSL_FIXTURE/redirected"
+    ln -s -- "$GSL_FIXTURE/redirected" "$GSL_FIXTURE/scan/sibling"
+elif [[ ${1:-} == fetch ]]; then
+    touch "$GSL_FIXTURE/redirect-fetched"
+fi'
+run_scoped gsl-tidy --repo-root "$app" --repo-root "$sibling" --dry-run
+check 'exact tidy reports a root that redirects between phases' grep -qx 1 "$fixture/status"
+check 'exact tidy never fetches the redirected root' absent "$fixture/redirect-fetched"
+
+make_cleanup_fixture exact-roots-occupancy
+make_cleanup_sibling
+mv -- "$sibling" "$wt/nested"
+printf 'nested/\n' >> "$app/.git/info/exclude"
+run_scoped gsl-tidy --repo-root "$app" --repo-root "$wt/nested" --dry-run
+check 'exact preview keeps a worktree containing another selected root' grep -q 'contains a selected repository root' "$fixture/out"
 
 make_cleanup_fixture failed-fetch
 make_cleanup_sibling

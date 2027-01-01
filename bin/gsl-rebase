@@ -5,7 +5,7 @@ unset CDPATH
 
 usage() {
     printf '%s\n' \
-        'Usage: gsl-rebase [--cwd DIR] [--auto-cleanup] [--stash-dirty|--no-stash-dirty] [--dry-run]' \
+        'Usage: gsl-rebase [--cwd DIR | --repo-root DIR [--repo-root DIR ...]] [--auto-cleanup] [--stash-dirty|--no-stash-dirty] [--dry-run]' \
         '' \
         'Scan Git checkouts at and below the selected directory.' \
         'Fetch remote-tracking refs, then rebase eligible feature checkouts onto remote main.' \
@@ -16,6 +16,8 @@ usage() {
         'Recognize Git ancestry and, with authenticated gh, GitHub.com merged PRs.' \
         '' \
         '  --cwd DIR       Scan DIR instead of the current directory.' \
+        '  --repo-root DIR Process only this primary Git checkout, without scanning for nested repositories.' \
+        '                  Repeat for multiple distinct roots. Cannot be combined with --cwd.' \
         '  --auto-cleanup  Delete verified merged branches locally and remotely without prompting.' \
         '  --stash-dirty     Enable local-only updates for eligible dirty checkouts (default).' \
         '  --no-stash-dirty  Skip dirty checkouts without stashing or rebasing.' \
@@ -25,6 +27,8 @@ usage() {
 }
 
 scan_dir=.
+cwd_option=false
+repo_roots=()
 auto_cleanup=false
 stash_dirty=true
 dry_run=false
@@ -36,6 +40,15 @@ while (( $# )); do
                 exit 2
             fi
             scan_dir=$2
+            cwd_option=true
+            shift
+            ;;
+        --repo-root)
+            if (( $# < 2 )) || [[ -z "$2" || "$2" == -* ]]; then
+                printf '%s\n' '--repo-root requires a directory. Prefix paths starting with - with ./.' >&2
+                exit 2
+            fi
+            repo_roots+=("$2")
             shift
             ;;
         --auto-cleanup) auto_cleanup=true ;;
@@ -48,6 +61,15 @@ while (( $# )); do
     shift
 done
 
+exact_roots=false
+if (( ${#repo_roots[@]} )); then
+    if "$cwd_option"; then
+        printf '%s\n' '--repo-root cannot be combined with --cwd.' >&2
+        exit 2
+    fi
+    exact_roots=true
+fi
+
 script=${BASH_SOURCE[0]}
 while [[ -L "$script" ]]; do
     link_dir=$(cd -P -- "$(dirname -- "$script")" && pwd) || exit 1
@@ -58,8 +80,10 @@ gsl_root=$(cd -P -- "$(dirname -- "$script")/.." && pwd) || exit 1
 # shellcheck source=../lib/gsl-git.sh
 source "$gsl_root/lib/gsl-git.sh" || exit 1
 
-[[ "$scan_dir" == /* ]] || scan_dir=./$scan_dir
-cd -- "$scan_dir" || exit 2
+if ! "$exact_roots"; then
+    [[ "$scan_dir" == /* ]] || scan_dir=./$scan_dir
+    cd -- "$scan_dir" || exit 2
+fi
 
 if ! command -v git >/dev/null 2>&1; then
     printf 'Git is required.\n' >&2
@@ -943,8 +967,12 @@ sync_repo() (
     local repo=$1 status git_dir dirty_lock_dir
     local dirty_mode_used=false
     cd -- "$repo" || return 1
-    [[ $(git rev-parse --show-prefix 2>/dev/null) == '' &&
-       $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]] || return 0
+    if "$exact_roots"; then
+        is_primary_repo_root "$repo" || return 1
+    else
+        [[ $(git rev-parse --show-prefix 2>/dev/null) == '' &&
+           $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]] || return 0
+    fi
     printf '\n== %s ==\n' "$repo"
 
     if worktree_locked; then
@@ -979,16 +1007,31 @@ sync_repo() (
     clean_branches
 )
 
-find . -name .git -prune -print0 | (
-    failed=0
-    while IFS= LC_ALL=C read -r -d '' marker; do
-        [[ -d "$marker" || -f "$marker" ]] || continue
-        sync_repo "${marker%/.git}" </dev/null
-        case $? in
-            0) ;;
-            130) exit 130 ;;
-            *) failed=1 ;;
-        esac
-    done
-    exit "$failed"
-)
+repo_listing=$(mktemp "${TMPDIR:-/tmp}/gsl-rebase-repos.XXXXXX") || exit 1
+trap 'rm -f -- "$repo_listing"' EXIT
+if "$exact_roots"; then
+    if ! exact_repo_roots "${repo_roots[@]}" > "$repo_listing"; then
+        printf 'Could not validate every --repo-root; no rebase or branch cleanup was run.\n' >&2
+        exit 1
+    fi
+elif ! find . -name .git -prune -print0 > "$repo_listing"; then
+    printf 'Could not complete repository discovery; no rebase or branch cleanup was run.\n' >&2
+    exit 1
+fi
+
+failed=0
+while IFS= LC_ALL=C read -r -d '' entry; do
+    if "$exact_roots"; then
+        repo=$entry
+    else
+        [[ -d "$entry" || -f "$entry" ]] || continue
+        repo=${entry%/.git}
+    fi
+    sync_repo "$repo" </dev/null
+    case $? in
+        0) ;;
+        130) exit 130 ;;
+        *) failed=1 ;;
+    esac
+done < "$repo_listing"
+exit "$failed"

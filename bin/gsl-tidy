@@ -5,7 +5,7 @@ unset CDPATH
 
 usage() {
     printf '%s\n' \
-        'Usage: gsl-tidy [--cwd DIR] [--auto-cleanup] [--stash-dirty|--no-stash-dirty] [--dry-run]' \
+        'Usage: gsl-tidy [--cwd DIR | --repo-root DIR [--repo-root DIR ...]] [--auto-cleanup] [--stash-dirty|--no-stash-dirty] [--dry-run]' \
         '       gsl-tidy [--cwd DIR] --candidates' \
         '' \
         'Housekeeping for Git checkouts at and below the selected directory.' \
@@ -22,6 +22,8 @@ usage() {
         'Every removal is rechecked first. Anything changed or unverifiable is kept with its branch.' \
         '' \
         '  --cwd DIR       Scan DIR instead of the current directory.' \
+        '  --repo-root DIR Process only this primary Git checkout, without scanning for nested repositories.' \
+        '                  Repeat for multiple distinct roots. Cannot be combined with --cwd or --candidates.' \
         '  --auto-cleanup  Clean up without prompting. Linked worktree removal also requires verified Orca inactivity.' \
         '  --stash-dirty     Enable local-only updates for eligible dirty checkouts (default).' \
         '  --no-stash-dirty  Skip dirty checkouts without stashing or rebasing.' \
@@ -35,6 +37,8 @@ usage() {
 }
 
 scan_dir=.
+cwd_option=false
+repo_roots=()
 auto_cleanup=false
 stash_dirty=true
 dry_run=false
@@ -48,6 +52,15 @@ while (( $# )); do
                 exit 2
             fi
             scan_dir=$2
+            cwd_option=true
+            shift
+            ;;
+        --repo-root)
+            if (( $# < 2 )) || [[ -z "$2" || "$2" == -* ]]; then
+                printf '%s\n' '--repo-root requires a directory. Prefix paths starting with - with ./.' >&2
+                exit 2
+            fi
+            repo_roots+=("$2")
             shift
             ;;
         --auto-cleanup) normal_option=true; auto_cleanup=true ;;
@@ -60,6 +73,15 @@ while (( $# )); do
     esac
     shift
 done
+
+exact_roots=false
+if (( ${#repo_roots[@]} )); then
+    if "$cwd_option" || "$candidates"; then
+        printf '%s\n' '--repo-root cannot be combined with --cwd or --candidates.' >&2
+        exit 2
+    fi
+    exact_roots=true
+fi
 
 script=${BASH_SOURCE[0]}
 while [[ -L "$script" ]]; do
@@ -75,10 +97,12 @@ if "$auto_cleanup"; then
     caller_dir=$(pwd -P && printf '.') || exit 1
     caller_dir=${caller_dir%$'\n.'}
 fi
-[[ "$scan_dir" == /* ]] || scan_dir=./$scan_dir
-cd -- "$scan_dir" || exit 2
-scan_dir=$(pwd -P && printf '.') || exit 1
-scan_dir=${scan_dir%$'\n.'}
+if ! "$exact_roots"; then
+    [[ "$scan_dir" == /* ]] || scan_dir=./$scan_dir
+    cd -- "$scan_dir" || exit 2
+    scan_dir=$(pwd -P && printf '.') || exit 1
+    scan_dir=${scan_dir%$'\n.'}
+fi
 
 if "$candidates" && "$normal_option"; then
     printf '%s\n' '--candidates cannot be combined with normal tidy options.' >&2
@@ -288,6 +312,11 @@ worktree_idle() (
     [[ -d "$path" ]] || keep 'missing directory'
     cd -P -- "$path" && [[ $(pwd -P) == "$path" && -f .git && $(git rev-parse --show-toplevel) == "$path" ]] ||
         keep 'the directory is not the registered checkout'
+    if "$exact_roots"; then
+        for root in "${repo_roots[@]}"; do
+            [[ "$root" != "$path" && "$root" != "${path%/}/"* ]] || keep 'contains a selected repository root'
+        done
+    fi
     # Git can warn about unreadable paths and still succeed, so any output is inconclusive.
     changes=$(git --no-optional-locks status --porcelain --untracked-files=normal --ignore-submodules=none 2>&1) ||
         keep 'could not check for uncommitted changes'
@@ -494,6 +523,10 @@ tidy_worktrees() (
 tidy_repo() (
     local repo=$1
     cd -- "$repo" && [[ -d .git ]] || return 3
+    if "$exact_roots"; then
+        local scan_dir=$repo
+        is_primary_repo_root "$repo" || return 3
+    fi
     printf '\n== %s ==\n' "$repo"
     git fetch --all --prune --no-prune-tags --no-tags --no-recurse-submodules || return 3
     tidy_worktrees
@@ -503,15 +536,34 @@ kept_branches=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-kept.XXXXXX") || exit 1
 repo_listing=''
 trap 'rm -f -- "$kept_branches" ${repo_listing:+"$repo_listing"}' EXIT
 repo_listing=$(mktemp "${TMPDIR:-/tmp}/gsl-tidy-repos.XXXXXX") || exit 1
-if ! find . -name .git -type d -prune -print0 > "$repo_listing"; then
-    printf 'Could not complete repository discovery; no cleanup was run.\n' >&2
-    exit 1
+if "$exact_roots"; then
+    if ! exact_repo_roots "${repo_roots[@]}" > "$repo_listing"; then
+        printf 'Could not validate every --repo-root; no cleanup was run.\n' >&2
+        exit 1
+    fi
+    repo_roots=()
+    rebase_args=()
+    while IFS= LC_ALL=C read -r -d '' repo; do
+        repo_roots+=("$repo")
+        rebase_args+=(--repo-root "$repo")
+    done < "$repo_listing"
+else
+    if ! find . -name .git -type d -prune -print0 > "$repo_listing"; then
+        printf 'Could not complete repository discovery; no cleanup was run.\n' >&2
+        exit 1
+    fi
+    rebase_args=(--cwd "$scan_dir")
 fi
 
 failed=0
 kept_complete=true
-while IFS= LC_ALL=C read -r -d '' marker; do
-    tidy_repo "${marker%/.git}" </dev/null
+while IFS= LC_ALL=C read -r -d '' entry; do
+    if "$exact_roots"; then
+        repo=$entry
+    else
+        repo=${entry%/.git}
+    fi
+    tidy_repo "$repo" </dev/null
     case $? in
         0) ;;
         130) exit 130 ;;
@@ -528,7 +580,6 @@ if ! "$kept_complete"; then
     printf 'Could not record every kept branch; no branches will be deleted.\n' >&2
 fi
 
-rebase_args=(--cwd "$scan_dir")
 "$auto_cleanup" && rebase_args+=(--auto-cleanup)
 if "$stash_dirty"; then
     rebase_args+=(--stash-dirty)

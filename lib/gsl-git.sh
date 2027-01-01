@@ -50,6 +50,47 @@ common_git_dir() (
     cd -P -- "$dir" && pwd -P
 )
 
+# Require a primary checkout with its own Git directory, not a subdirectory, linked worktree,
+# or a Git directory that redirects to another repository. Caller is in physical directory $1.
+is_primary_repo_root() {
+    local top common
+    [[ -d .git && ! -L .git ]] || return 1
+    top=$(git rev-parse --show-toplevel && printf '.') || return 1
+    common=$(common_git_dir && printf '.') || return 1
+    [[ ${top%$'\n.'} == "$1" && ${common%$'\n.'} == "${1%/}/.git" ]]
+}
+
+# Emit absolute, physical checkout paths as NUL-delimited records after validating every operand.
+exact_repo_roots() (
+    local path root physical seen roots=()
+    cd -P -- . || return 1
+    for path in "$@"; do
+        root=$(cd -L -- "$path" && pwd -L && printf '.') || return 1
+        physical=$(cd -P -- "$path" && pwd -P && printf '.') || return 1
+        # In particular, a path passed from tidy to rebase must not redirect between phases.
+        if [[ "$root" != "$physical" ]]; then
+            printf 'Repository root resolves through a different path: %q\n' "$path" >&2
+            return 1
+        fi
+        root=${root%$'\n.'}
+        if ! (cd -P -- "$root" && is_primary_repo_root "$root"); then
+            printf 'Not a primary Git checkout root: %q\n' "$path" >&2
+            return 1
+        fi
+        for seen in "${roots[@]}"; do
+            if [[ "$root" == "$seen" || "$root" -ef "$seen" ]]; then
+                printf 'Duplicate repository root: %q\n' "$path" >&2
+                return 1
+            fi
+        done
+        roots+=("$root")
+    done
+    if (( $# == 0 )); then
+        return 1
+    fi
+    printf '%s\0' "${roots[@]}"
+)
+
 # Resolve the remote, its default branch and tip, and the GitHub repository for the repository in
 # the current directory. Returns 0 on success, 2 when cleanup should be skipped (a message is
 # printed), and 1 on error.
